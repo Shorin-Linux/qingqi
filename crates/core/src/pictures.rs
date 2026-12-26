@@ -49,6 +49,8 @@ impl Pictures {
         });
         Pictures(tx)
     }
+    /// Has the helper ready before the first icon is asked for.
+    pub fn prepare(&self) { self.ask(Want { id: u32::MAX, file: PathBuf::new(), px: 0, mask: false }); }
     pub fn ask(&self, w: Want) { self.0.send(w).ok(); }
 }
 
@@ -71,7 +73,8 @@ pub fn serve() {
         let mut w = l.split(' ');
         let (Some(px), Some(mask), Some(hex)) = (w.next().and_then(|v| v.parse().ok()), w.next(), w.next()) else { return };
         let file: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(&hex[i * 2..][..2], 16).ok()).collect();
-        let (w, h, d) = decode(Path::new(&std::ffi::OsString::from_vec(file)), px, mask == "1").unwrap_or_default();
+        if px == 0 { for l in [c"librsvg-2.so.2", c"libcairo.so.2"] { Lib::open(l); } }
+        let (w, h, d) = if px == 0 { None } else { decode(Path::new(&std::ffi::OsString::from_vec(file)), px, mask == "1") }.unwrap_or_default();
         if out.write_all(&[w, h, d.len() as u32].map(u32::to_ne_bytes).concat()).and_then(|()| out.write_all(&d)).and_then(|()| out.flush()).is_err() { return; }
     }
 }

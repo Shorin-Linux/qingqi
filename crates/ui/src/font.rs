@@ -36,6 +36,7 @@ unsafe extern "C" {
 }
 #[link(name = "fontconfig")]
 unsafe extern "C" {
+    fn FcInit() -> c_int;
     fn FcPatternCreate() -> P;
     fn FcPatternDestroy(p: P);
     fn FcPatternAddString(p: P, k: *const c_char, s: *const c_char) -> c_int;
@@ -68,6 +69,9 @@ pub struct Drawn { pub w: u32, pub h: u32, pub left: i32, pub top: i32, pub colo
 pub struct Style { /** 26.6 pixels. */ pub size: i32, pub bold: bool }
 
 pub struct Fonts { lib: P, buffer: P, family: CString, faces: Vec<Face>, main: [Option<u16>; 2], /** Which face has a character the main one lacks. */ other: HashMap<(char, bool), u16> }
+
+/// Reads the font settings, which takes a while and can happen beside other work.
+pub fn prepare() { unsafe { FcInit(); } }
 
 impl Fonts {
     pub fn new(family: &str) -> Self {

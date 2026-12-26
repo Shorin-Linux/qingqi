@@ -449,6 +449,7 @@ impl Drop for Buffer { fn drop(&mut self) { self.wl.destroy(); } }
 /// Opens the window and runs until it's closed.
 pub fn run<A: Program>(id: &str, title: &str, size: (i32, i32), min: (i32, i32), family: &str, make: impl FnOnce(&mut Window) -> A) -> Result<(), String> {
     let e = |x: &dyn std::fmt::Display| x.to_string();
+    let fonts = std::thread::spawn(crate::font::prepare);
     let conn = Connection::connect_to_env().map_err(|x| e(&x))?;
     let (globals, mut queue) = registry_queue_init::<Window>(&conn).map_err(|x| e(&x))?;
     let q = queue.handle();
@@ -477,6 +478,7 @@ pub fn run<A: Program>(id: &str, title: &str, size: (i32, i32), min: (i32, i32),
     conn.flush().ok();
     // The compositor answers while the program and its fonts load.
     let mut app = make(&mut w);
+    fonts.join().ok();
     let mut p = Painter::new(family);
     while !w.closed {
         queue.dispatch_pending(&mut w).map_err(|x| e(&x))?;
