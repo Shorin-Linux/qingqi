@@ -15,13 +15,16 @@ pub enum Kind { /** A rounded rectangle, or its outline when `line` isn't 0. */ 
 pub struct Quad { pub rect: [f32; 4], /** x0, y0, x1, y1. */ pub clip: [f32; 4], /** Place in the atlas. */ pub uv: [f32; 4], /** RGBA, not premultiplied. */ pub color: [u8; 4], pub radius: f32, pub line: f32, pub kind: Kind }
 
 /// Rows of packed pictures. Starts over when full, since what's on screen is quickly drawn again.
-pub struct Atlas { pub size: u32, pub bytes: usize, pub data: Vec<u8>, shelves: Vec<(u32, u32, u32)>, /** Rows changed since they were last uploaded. */ pub dirty: (u32, u32) }
+pub struct Atlas { /** Changes when it has to be uploaded to a new texture. */ pub age: u32, pub size: u32, pub bytes: usize, pub data: Vec<u8>, shelves: Vec<(u32, u32, u32)>, /** Rows changed since they were last uploaded. */ pub dirty: (u32, u32) }
 
 impl Atlas {
-    pub fn new(size: u32, bytes: usize) -> Self { Atlas { size, bytes, data: vec![0; (size * size) as usize * bytes], shelves: vec![], dirty: (0, size) } }
+    pub fn new(size: u32, bytes: usize) -> Self { Atlas { age: 0, size, bytes, data: vec![0; (size * size) as usize * bytes], shelves: vec![], dirty: (0, size) } }
     pub fn clear(&mut self) { self.shelves.clear(); }
+    /// Starts over at another size.
+    pub fn resize(&mut self, size: u32) { *self = Atlas { age: self.age + 1, ..Atlas::new(size, self.bytes) }; }
+
     pub fn add(&mut self, w: u32, h: u32, src: &[u8]) -> Option<[f32; 4]> {
-        if w + 1 > self.size { return None; }
+        if w + 1 > self.size || h + 1 > self.size { return None; }
         let i = self.shelves.iter().position(|s| s.1 > h && s.1 <= h + h / 4 + 4 && s.2 + w < self.size).or_else(|| {
             let y = self.shelves.last().map_or(0, |s| s.0 + s.1);
             (y + h < self.size).then(|| { self.shelves.push((y, h + 1, 0)); self.shelves.len() - 1 })
@@ -41,6 +44,9 @@ struct Spot { uv: [f32; 4], left: f32, top: f32, scale: f32, color: bool }
 /// A shaped line of text, shared while it stays on screen.
 pub struct Line { pub glyphs: Vec<Glyph>, pub width: f32 }
 
+/// A decoded picture, premultiplied BGRA, or one byte of coverage per pixel when it takes the text's colour.
+pub struct Pixels { pub id: u32, pub w: u32, pub h: u32, pub mask: bool, pub data: Vec<u8> }
+
 pub struct Painter {
     pub quads: Vec<Quad>,
     pub fonts: Fonts,
@@ -49,21 +55,62 @@ pub struct Painter {
     pub clip: [f32; 4],
     spots: HashMap<(u16, u32, i32, u8), Option<Spot>>,
     lines: HashMap<(Box<str>, Style), (Rc<Line>, bool)>,
-    full: bool,
+    shown: HashMap<u32, Option<[f32; 4]>>,
+    /// How often the atlas ran out in a row, and which one it was.
+    full: Option<bool>, tight: [u8; 2],
 }
 
 impl Painter {
-    pub fn new(family: &str) -> Self { Painter { quads: vec![], fonts: Fonts::new(family), masks: Atlas::new(512, 1), pictures: Atlas::new(512, 4), clip: [0.0; 4], spots: HashMap::new(), lines: HashMap::new(), full: false } }
+    pub fn new(family: &str) -> Self { Painter { quads: vec![], fonts: Fonts::new(family), masks: Atlas::new(512, 1), pictures: Atlas::new(512, 4), clip: [0.0; 4], spots: HashMap::new(), lines: HashMap::new(), shown: HashMap::new(), full: None, tight: [0; 2] } }
 
     /// Starts a frame, forgetting text the last one didn't show.
     pub fn begin(&mut self, w: f32, h: f32) {
         self.quads.clear();
         self.clip = [0.0, 0.0, w, h];
+        for a in [&mut self.masks, &mut self.pictures] { if a.size == 0 { a.resize(512); } }
         self.lines.retain(|_, l| std::mem::take(&mut l.1));
-        if std::mem::take(&mut self.full) { self.masks.clear(); self.pictures.clear(); self.spots.clear(); }
+match self.full.take() {
+            None => self.tight = [0; 2],
+            Some(pictures) => {
+                let (a, n) = if pictures { (&mut self.pictures, &mut self.tight[1]) } else { (&mut self.masks, &mut self.tight[0]) };
+                *n += 1;
+                // Emptying wasn't enough: this frame needs more room than there is.
+                if *n > 1 && a.size < 4096 { let s = a.size * 2; a.resize(s); } else { a.clear(); }
+                self.spots.retain(|_, s| s.is_some_and(|s| s.color != pictures));
+                if pictures { self.shown.clear(); } else { self.shown.retain(|_, _| false); }
+            }
+        }
     }
     /// Whether the atlas ran out, and the frame has to be made again.
-    pub fn ran_out(&self) -> bool { self.full }
+    pub fn ran_out(&self) -> bool { self.full.is_some() }
+
+    /// Lets go of everything that can be drawn again.
+    pub fn shrink(&mut self) {
+        self.masks.resize(0);
+        self.pictures.resize(0);
+        (self.spots, self.shown, self.quads) = (HashMap::new(), HashMap::new(), vec![]);
+        self.lines.shrink_to_fit();
+    }
+
+    /// Draws a picture at its own size, centred in `r`.
+    pub fn picture(&mut self, i: &Pixels, r: [f32; 4], tint: [u8; 4]) {
+        let c = self.clip;
+        if r[0] >= c[2] || r[1] >= c[3] || r[0] + r[2] <= c[0] || r[1] + r[3] <= c[1] { return; }
+        let uv = match self.shown.get(&i.id) {
+            Some(uv) => *uv,
+            None => {
+                let to = if i.mask { &mut self.masks } else { &mut self.pictures };
+                let uv = to.add(i.w, i.h, &i.data);
+                if uv.is_none() { if to.size < 4096 { self.full = Some(!i.mask); } return; }
+                self.shown.insert(i.id, uv);
+                uv
+            }
+        };
+        let Some(uv) = uv else { return };
+        let k = (r[2] / uv[2]).min(r[3] / uv[3]).min(1.0);
+        let (w, h) = (uv[2] * k, uv[3] * k);
+        self.push(Quad { rect: [(r[0] + (r[2] - w) / 2.0).round(), (r[1] + (r[3] - h) / 2.0).round(), w, h], clip: [0.0; 4], uv, color: if i.mask { tint } else { [255, 255, 255, tint[3]] }, radius: 0.0, line: 0.0, kind: if i.mask { Kind::Mask } else { Kind::Picture } });
+    }
 
     pub fn push(&mut self, mut q: Quad) {
         let (r, c) = (q.rect, self.clip);
@@ -104,7 +151,7 @@ impl Painter {
             Some(d) => {
                 let d = if part > 0 && !d.color { shift(d, part) } else { d };
                 let to = if d.color { &mut self.pictures } else { &mut self.masks };
-                let Some(uv) = to.add(d.w, d.h, &d.data) else { self.full = true; return None };
+                let Some(uv) = to.add(d.w, d.h, &d.data) else { self.full = Some(d.color); return None };
                 Some(Spot { uv, left: d.left as f32, top: d.top as f32, scale: d.scale, color: d.color })
             }
         };

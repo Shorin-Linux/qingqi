@@ -1,7 +1,9 @@
 //! Boxes, rows and columns: described anew for every frame, laid out in points, painted in pixels.
 
 use crate::font::Style;
-use crate::paint::Painter;
+use crate::edit::TextEdit;
+use crate::paint::{Painter, Pixels};
+use std::rc::Rc;
 
 pub type Rect = [f32; 4];
 pub type Color = [u8; 4];
@@ -10,9 +12,12 @@ pub type Color = [u8; 4];
 pub enum Cut { /** Runs past its box. */ No, End, Middle, /** Up to this many lines. */ Wrap(usize) }
 pub struct Text { pub text: String, pub size: f32, pub bold: bool, pub color: Color, pub cut: Cut, pub center: bool }
 
+/// A text field's contents, and where they ended up.
+pub struct Field { pub text: String, hint: String, size: f32, color: Color, dim: Color, select: Color, sel: (usize, usize), pre: std::ops::Range<usize>, focused: bool, secret: bool, /** Places the caret can be: byte in the drawn text, and points from the left. */ stops: Vec<(usize, f32)>, shift: f32, /** The caret, for the input method. */ pub caret: Rect }
+
 /// `S` is what a press does: the program's own command type, so a frame needs no boxed closures.
 pub struct El<S> {
-    pub key: String, pub label: String, pub action: Option<S>, pub text: Option<Text>, pub kids: Vec<El<S>>,
+    pub key: String, pub label: String, pub action: Option<S>, pub text: Option<Text>, pub pic: Option<(Rc<Pixels>, Color)>, pub field: Option<Box<Field>>, pub kids: Vec<El<S>>,
     row: bool, w: Option<f32>, h: Option<f32>, full: (bool, bool), max_h: f32, grow: f32, gap: f32, /** Left, top, right, bottom. */ pad: Rect, center: (bool, bool),
     /// Out of the flow: distances from the left, top, right and bottom.
     pin: Option<[Option<f32>; 4]>,
@@ -23,13 +28,31 @@ pub struct El<S> {
 }
 
 pub fn el<S>() -> El<S> {
-    El { key: String::new(), label: String::new(), action: None, text: None, kids: vec![], row: false, w: None, h: None, full: (false, false), max_h: f32::MAX, grow: 0.0, gap: 0.0, pad: [0.0; 4], center: (false, false), pin: None, fill: [0; 4], hover: None, border: None, shadow: 0.0, radius: 0.0, scroll: None, content: 0.0, rect: [0.0; 4] }
+    El { key: String::new(), label: String::new(), action: None, text: None, pic: None, field: None, kids: vec![], row: false, w: None, h: None, full: (false, false), max_h: f32::MAX, grow: 0.0, gap: 0.0, pad: [0.0; 4], center: (false, false), pin: None, fill: [0; 4], hover: None, border: None, shadow: 0.0, radius: 0.0, scroll: None, content: 0.0, rect: [0.0; 4] }
 }
 pub fn col<S>() -> El<S> { el() }
 pub fn row<S>() -> El<S> { El { row: true, ..el() } }
 pub fn text<S>(t: impl Into<String>, size: f32, color: Color) -> El<S> { El { text: Some(Text { text: t.into(), size, bold: false, color, cut: Cut::No, center: false }), ..el() } }
 
+pub fn picture<S>(p: Option<Rc<Pixels>>, size: f32, tint: Color) -> El<S> { El { pic: p.map(|p| (p, tint)), ..el() }.size(size, size) }
+pub fn field<S>(e: &TextEdit, hint: &str, size: f32, color: Color, dim: Color, select: Color) -> El<S> {
+    let (text, end) = e.shown();
+    let at = |i: usize| if e.secret { e.text[..i].chars().count() * 3 } else { i };
+    let pre = if e.preedit.is_empty() { 0..0 } else { at(e.sel.1)..end };
+    let sel = if e.preedit.is_empty() { (at(e.sel.0), end) } else { (end, end) };
+    El { field: Some(Box::new(Field { text, hint: hint.into(), size, color, dim, select, sel, pre, focused: e.focused, secret: e.secret, stops: vec![], shift: 0.0, caret: [0.0; 4] })), ..el() }
+}
+
 impl<S> El<S> {
+    /// The byte of the edited text nearest to a point across.
+    pub fn byte_at(&self, e: &TextEdit, x: f32) -> usize {
+        let Some(f) = &self.field else { return 0 };
+        let x = x - self.rect[0] + f.shift;
+        let i = f.stops.iter().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(0, |s| s.0);
+        if f.secret { e.text.char_indices().nth(i / 3).map_or(e.text.len(), |c| c.0) } else { i.min(e.text.len()) }
+    }
+    pub fn find(&self, want: &impl Fn(&El<S>) -> bool) -> Option<&El<S>> { if want(self) { return Some(self); } self.kids.iter().find_map(|k| k.find(want)) }
+
     pub fn key(mut self, k: impl Into<String>) -> Self { self.key = k.into(); self }
     pub fn label(mut self, k: impl Into<String>) -> Self { self.label = k.into(); self }
     pub fn on_press(mut self, a: S) -> Self { self.action = Some(a); self }
@@ -71,7 +94,9 @@ impl<S> El<S> {
         let w = self.w.unwrap_or(if self.full.0 { room } else { f32::NAN });
         let (pw, ph) = (self.pad[0] + self.pad[2], self.pad[1] + self.pad[3]);
         let inner = (if w.is_nan() { room } else { w } - pw).max(0.0);
-        let (nw, nh) = if let Some(t) = &self.text {
+        let (nw, nh) = if let Some(f) = &self.field {
+            (inner, p.fonts.line(Style { size: (f.size * k * 64.0) as i32, bold: false }).1 / k)
+        } else if let Some(t) = &self.text {
             let st = style(t, k);
             let lines = fit(p, &t.text, st, inner * k, t.cut);
             let wide = lines.iter().map(|l| p.line(l, st).width).fold(0.0, f32::max) / k;
@@ -100,6 +125,14 @@ impl<S> El<S> {
 
     pub fn layout(&mut self, p: &mut Painter, k: f32, r: Rect) {
         self.rect = r;
+        if let Some(f) = &mut self.field {
+            let st = Style { size: (f.size * k * 64.0) as i32, bold: false };
+            let l = p.line(&f.text, st);
+            f.stops = starts(&l, f.text.len()).map(|s| (s.0, s.1 / k)).collect();
+            let x = place(&f.stops, f.sel.1);
+            f.shift = (x - r[2] + 2.0).max(0.0);
+            f.caret = [r[0] + x - f.shift, r[1], 1.0, r[3]];
+        }
         let i = [r[0] + self.pad[0], r[1] + self.pad[1], (r[2] - self.pad[0] - self.pad[2]).max(0.0), (r[3] - self.pad[1] - self.pad[3]).max(0.0)];
         let gaps = self.gap * self.flow().count().saturating_sub(1) as f32;
         let sizes: Vec<(f32, f32)> = if self.row {
@@ -161,12 +194,27 @@ impl<S> El<S> {
                 p.text(&l, st, r[0] + self.pad[0] * k + if t.center { ((r[2] - l.width) / 2.0).max(0.0) } else { 0.0 }, r[1] + self.pad[1] * k + up + high * i as f32, t.color);
             }
         }
+        if let Some((i, tint)) = &self.pic { p.picture(i, r, *tint); }
+        if let Some(f) = &self.field {
+            let st = Style { size: (f.size * k * 64.0) as i32, bold: false };
+            let up = p.fonts.line(st).0;
+            p.clip = [c[0].max(r[0]), c[1], c[2].min(r[0] + r[2] + k), c[3]];
+            let at = |b: usize| r[0] + (place(&f.stops, b) - f.shift) * k;
+            if f.focused && f.sel.0 != f.sel.1 { let (a, b) = (at(f.sel.0.min(f.sel.1)), at(f.sel.0.max(f.sel.1))); p.rect([a, r[1], b - a, r[3]], 3.0 * k, f.select); }
+            let (s, colour) = if f.text.is_empty() { (&f.hint, f.dim) } else { (&f.text, f.color) };
+            let l = p.line(s, st);
+            p.text(&l, st, r[0] - f.shift * k, r[1] + up, colour);
+            if !f.pre.is_empty() { let (a, b) = (at(f.pre.start), at(f.pre.end)); p.rect([a, r[1] + r[3] - k.round(), b - a, k.round().max(1.0)], 0.0, f.color); }
+            if f.focused { p.rect([at(f.sel.1).round(), r[1], (1.2 * k).round().max(1.0), r[3]], 0.0, f.color); }
+            p.clip = c;
+        }
         if self.scroll.is_some() { p.clip = [c[0].max(r[0]), c[1].max(r[1]), c[2].min(r[0] + r[2]), c[3].min(r[1] + r[3])]; }
         for e in &self.kids { e.paint(p, k, hot); }
         p.clip = c;
     }
 }
 
+fn place(stops: &[(usize, f32)], b: usize) -> f32 { stops.iter().filter(|s| s.0 >= b).map(|s| s.1).fold(f32::MAX, f32::min).min(stops.last().map_or(0.0, |s| s.1)) }
 fn style(t: &Text, k: f32) -> Style { Style { size: (t.size * k * 64.0) as i32, bold: t.bold } }
 
 /// Splits or shortens text to fit `room` pixels.

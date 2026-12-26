@@ -370,7 +370,7 @@ impl Window {
         self.streak = if now - self.last < FRESH { self.streak + 1 } else { 0 };
         (self.last, self.idle, self.dirty) = (now, false, false);
         let (size, k) = (self.pixels(), self.scale as f32 / 120.0);
-        for _ in 0..2 {
+        for _ in 0..8 {
             p.begin(size.0 as f32, size.1 as f32);
             app.draw(p, self, (size.0 as f32, size.1 as f32), k);
             // A full atlas is emptied and filled again with only what's needed now.
@@ -435,9 +435,10 @@ impl Window {
         self.idle = true;
         if self.gpu.take().is_some() { self.streak = 0; let s = self.pixels(); self.draw_cpu(p, s); }
         self.conn.flush().ok();
+        p.shrink();
+        app.idle();
         // SAFETY: only returns unused memory.
         unsafe { libc::malloc_trim(0); }
-        app.idle();
     }
 }
 impl Drop for Buffer { fn drop(&mut self) { self.wl.destroy(); } }

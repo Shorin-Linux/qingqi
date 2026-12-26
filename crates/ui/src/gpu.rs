@@ -11,7 +11,7 @@ use crate::paint::{Atlas, Painter, Quad};
 type R<T> = Result<T, String>;
 fn e(w: &'static str) -> impl Fn(vk::Result) -> String { move |r| format!("{w}: {r}") }
 
-struct Texture { image: vk::Image, view: vk::ImageView, memory: vk::DeviceMemory, at: *mut u8, pitch: usize }
+struct Texture { age: u32, image: vk::Image, view: vk::ImageView, memory: vk::DeviceMemory, at: *mut u8, pitch: usize }
 
 pub struct Gpu {
     _entry: ash::Entry,
@@ -138,6 +138,8 @@ impl Gpu {
     }
     unsafe fn drop_images(&mut self) { unsafe { for v in self.views.drain(..) { self.device.destroy_image_view(v, None); } for s in self.drawn.drain(..) { self.device.destroy_semaphore(s, None); } } }
 
+    unsafe fn drop_textures(&mut self) { unsafe { let d = &self.device; for t in self.textures.drain(..) { d.destroy_image_view(t.view, None); d.destroy_image(t.image, None); d.free_memory(t.memory, None); } } }
+
     unsafe fn texture(&self, a: &Atlas) -> R<Texture> {
         unsafe {
             let format = if a.bytes == 1 { vk::Format::R8_UNORM } else { vk::Format::B8G8R8A8_UNORM };
@@ -146,7 +148,7 @@ impl Gpu {
             self.device.bind_image_memory(image, memory, 0).map_err(e("bind"))?;
             let l = self.device.get_image_subresource_layout(image, vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, array_layer: 0 });
             let view = self.device.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(WHOLE), None).map_err(e("view"))?;
-            Ok(Texture { image, view, memory, at: at.add(l.offset as usize), pitch: l.row_pitch as usize })
+            Ok(Texture { age: a.age, image, view, memory, at: at.add(l.offset as usize), pitch: l.row_pitch as usize })
         }
     }
 
@@ -156,6 +158,11 @@ impl Gpu {
         unsafe {
             let d = self.device.clone();
             d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(e("fence"))?;
+            if self.textures.iter().zip([&p.masks, &p.pictures]).any(|(t, a)| t.age != a.age) {
+                d.device_wait_idle().map_err(e("wait"))?;
+                self.drop_textures();
+                self.fresh = true;
+            }
             if self.textures.is_empty() {
                 for a in [&p.masks, &p.pictures] { let t = self.texture(a)?; self.textures.push(t); }
                 for (i, t) in self.textures.iter().enumerate() {
@@ -246,8 +253,8 @@ impl Drop for Gpu {
         unsafe {
             self.device.device_wait_idle().ok();
             self.drop_images();
+            self.drop_textures();
             let d = &self.device;
-            for t in self.textures.drain(..) { d.destroy_image_view(t.view, None); d.destroy_image(t.image, None); d.free_memory(t.memory, None); }
             d.destroy_buffer(self.buffer.0, None);
             d.free_memory(self.buffer.1, None);
             d.destroy_pipeline(self.pipeline, None);
