@@ -26,6 +26,8 @@ macro_rules! api { ($($name:ident($($t:ty),*) -> $r:ty;)*) => {
 api! {
     sd_bus_open_user(*mut P) -> c_int;
     sd_bus_add_fallback(P, *mut P, S, Handler, P) -> c_int;
+    sd_bus_add_match(P, *mut P, S, Handler, P) -> c_int;
+    sd_bus_slot_unref(P) -> P;
     sd_bus_request_name(P, S, u64) -> c_int;
     sd_bus_release_name(P, S) -> c_int;
     sd_bus_process(P, *mut P) -> c_int;
@@ -122,22 +124,33 @@ impl Msg {
     }
 }
 
+/// Something being listened for, until this is dropped.
+pub struct Watch(P);
+impl Drop for Watch { fn drop(&mut self) { unsafe { (api().sd_bus_slot_unref)(self.0); } } }
+
 pub enum Took { Yes, No, /** It was for us, but made no sense. */ Bad }
+
+unsafe extern "C" fn call<T>(m: P, s: P, _: P) -> c_int {
+    // SAFETY: only runs inside `process`, while nobody else has the state.
+    unsafe { let s = &mut *s.cast::<(T, fn(&mut T, Msg) -> Took)>(); match (s.1)(&mut s.0, Msg((api().sd_bus_message_ref)(m))) { Took::Yes => 1, Took::No => 0, Took::Bad => -libc::EINVAL } }
+}
 
 /// The connection to the session. Calls below one path go to `T`'s handler.
 pub struct Bus<T> { bus: P, state: *mut (T, fn(&mut T, Msg) -> Took) }
 impl<T> Bus<T> {
     pub fn new(path: &CStr, state: T, on: fn(&mut T, Msg) -> Took) -> Result<Self, String> {
-        unsafe extern "C" fn call<T>(m: P, s: P, _: P) -> c_int {
-            // SAFETY: only runs inside `process`, while nobody else has the state.
-            unsafe { let s = &mut *s.cast::<(T, fn(&mut T, Msg) -> Took)>(); match (s.1)(&mut s.0, Msg((api().sd_bus_message_ref)(m))) { Took::Yes => 1, Took::No => 0, Took::Bad => -libc::EINVAL } }
-        }
         let mut bus = null_mut();
         check(unsafe { (api().sd_bus_open_user)(&mut bus) })?;
         // Both live until the program ends.
         let state = Box::into_raw(Box::new((state, on)));
         check(unsafe { (api().sd_bus_add_fallback)(bus, null_mut(), path.as_ptr(), call::<T>, state.cast()) })?;
         Ok(Bus { bus, state })
+    }
+    /// Has the handler told when a program leaves the bus, as the signal NameOwnerChanged.
+    pub fn watch(&self, name: &str) -> Option<Watch> {
+        let rule = CString::new(format!("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{name}',arg2=''")).ok()?;
+        let mut slot = null_mut();
+        check(unsafe { (api().sd_bus_add_match)(self.bus, &mut slot, rule.as_ptr(), call::<T>, self.state.cast()) }).ok().map(|_| Watch(slot))
     }
     pub fn own(&self, name: &CStr) -> Result<(), String> { check(unsafe { (api().sd_bus_request_name)(self.bus, name.as_ptr(), 0) }).map(drop) }
     pub fn disown(&self, name: &CStr) { unsafe { (api().sd_bus_release_name)(self.bus, name.as_ptr()); } }

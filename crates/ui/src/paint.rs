@@ -184,18 +184,26 @@ fn shift(d: Drawn, part: u8) -> Drawn {
     Drawn { w: d.w + 1, data, ..d }
 }
 
-fn over(dst: &mut u32, c: [u32; 4], a: u32) {
-    // `c` is premultiplied, 0 to 255; `a` scales it, 0 to 256.
-    let inv = 256 - ((c[3] * a) >> 8) - (((c[3] * a) >> 8) >> 7);
-    let ch = |s: u32| ((c[s as usize] * a) >> 8) + (((*dst >> (s * 8)) & 255) * inv >> 8);
-    *dst = ch(0).min(255) | ch(1).min(255) << 8 | ch(2).min(255) << 16 | ch(3).min(255) << 24;
+/// A colour scaled by coverage, 0 to 256, and what share of the old colour stays. `c` is premultiplied, 0 to 255.
+#[inline(always)]
+fn scaled(c: [u32; 4], a: u32) -> (u32, u32) {
+    // Two channels at a time, with room between them.
+    let (rb, ga) = (((c[0] | c[2] << 16) * a) >> 8 & 0xff00ff, ((c[1] | c[3] << 16) * a) & 0xff00ff00);
+    let s = ga >> 24;
+    (rb | ga, 256 - s - (s >> 7))
 }
+#[inline(always)]
+fn mix(d: u32, (c, keep): (u32, u32)) -> u32 { c.wrapping_add(((d & 0xff00ff) * keep) >> 8 & 0xff00ff).wrapping_add(((d >> 8 & 0xff00ff) * keep) & 0xff00ff00) }
+#[inline(always)]
+fn over(dst: &mut u32, c: [u32; 4], a: u32) { *dst = mix(*dst, scaled(c, a)); }
 
 /// Distance to the edge of a rounded rectangle, less than 0 inside.
+#[inline]
 fn edge(px: f32, py: f32, r: [f32; 4], radius: f32) -> f32 {
     let (hx, hy) = (r[2] / 2.0, r[3] / 2.0);
     let (x, y) = ((px - r[0] - hx).abs() - hx + radius, (py - r[1] - hy).abs() - hy + radius);
-    x.max(0.0).hypot(y.max(0.0)) + x.max(y).min(0.0) - radius
+    let (a, b) = (x.max(0.0), y.max(0.0));
+    (a * a + b * b).sqrt() + x.max(y).min(0.0) - radius
 }
 
 fn draw(p: &Painter, q: &Quad, out: &mut [u32], width: usize, area: [i32; 4]) {
@@ -222,7 +230,7 @@ fn draw(p: &Painter, q: &Quad, out: &mut [u32], width: usize, area: [i32; 4]) {
                 while x < x1 {
                     if x >= ia && x < ib {
                         let end = ib.min(x1);
-                        if q.line == 0.0 { if a == 255 { row[x as usize..end as usize].fill(col[0] | col[1] << 8 | col[2] << 16 | 255 << 24); } else { for d in &mut row[x as usize..end as usize] { over(d, col, 256); } } }
+                        if q.line == 0.0 { if a == 255 { row[x as usize..end as usize].fill(col[0] | col[1] << 8 | col[2] << 16 | 255 << 24); } else { let m = scaled(col, 256); for d in &mut row[x as usize..end as usize] { *d = mix(*d, m); } } }
                         x = end;
                         continue;
                     }
@@ -235,7 +243,13 @@ fn draw(p: &Painter, q: &Quad, out: &mut [u32], width: usize, area: [i32; 4]) {
             }
             Kind::Shadow => {
                 let i = [r[0] + q.line, r[1] + q.line, r[2] - q.line * 2.0, r[3] - q.line * 2.0];
-                for x in x0..x1 { let k = (0.5 - edge(x as f32 + 0.5, py, i, q.radius) / q.line * 0.5).clamp(0.0, 1.0); if k > 0.0 { over(&mut row[x as usize], col, (k * k * (3.0 - 2.0 * k) * 256.0) as u32); } }
+                let cover = |x: i32| { let k = (0.5 - edge(x as f32 + 0.5, py, i, q.radius) / q.line * 0.5).clamp(0.0, 1.0); (k * k * (3.0 - 2.0 * k) * 256.0) as u32 };
+                // Between the corners a row is as far from the edge all along.
+                let (mid, half) = (i[0] + i[2] / 2.0, i[2] / 2.0 - q.radius + ((py - i[1] - i[3] / 2.0).abs() - i[3] / 2.0 + q.radius).min(0.0));
+                let (ia, ib) = if half > 1.0 { ((mid - half).ceil() as i32, (mid + half).floor() as i32) } else { (0, 0) };
+                let (ia, ib) = (ia.clamp(x0, x1), ib.clamp(x0, x1));
+                for x in (x0..ia).chain(ib.max(ia)..x1) { let k = cover(x); if k > 0 { over(&mut row[x as usize], col, k); } }
+                if ia < ib { let k = cover(ia); if k > 0 { let m = scaled(col, k); for d in &mut row[ia as usize..ib as usize] { *d = mix(*d, m); } } }
             }
             Kind::Mask | Kind::Picture => {
                 let (sx, sy) = (q.uv[2] / r[2], q.uv[3] / r[3]);
@@ -249,5 +263,37 @@ fn draw(p: &Painter, q: &Quad, out: &mut [u32], width: usize, area: [i32; 4]) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod blend_tests {
+    use super::*;
+    #[test]
+    fn mixing_two_channels_at_once_changes_nothing() {
+        let slow = |d: u32, c: [u32; 4], a: u32| {
+            let inv = 256 - ((c[3] * a) >> 8) - (((c[3] * a) >> 8) >> 7);
+            (0..4).map(|s| (((c[s] * a) >> 8) + (((d >> (s * 8)) & 255) * inv >> 8)).min(255) << (s * 8)).sum::<u32>()
+        };
+        for alpha in 0..=255u32 { for a in (0..=256).step_by(4) { for v in [0, 1, 127, 128, 200, 255u32] {
+            let (c, d) = ([alpha, alpha / 2, alpha * v / 255, alpha], v | (255 - v) << 8 | v / 2 << 16 | 255 << 24);
+            let mut fast = d;
+            over(&mut fast, c, a);
+            assert_eq!(fast, slow(d, c, a), "{c:?} {a} {d:x}");
+        } } }
+    }
+    #[test]
+    fn a_shadow_is_even_between_its_corners() {
+        let q = Quad { rect: [2.5, 1.0, 90.0, 60.0], clip: [0.0, 0.0, 100.0, 64.0], uv: [0.0; 4], color: [0, 0, 0, 200], radius: 9.0, line: 12.0, kind: Kind::Shadow };
+        let p = Painter::new("Sans");
+        let mut v = vec![u32::MAX; 6400];
+        draw(&p, &q, &mut v, 100, [0, 0, 100, 64]);
+        let i = [14.5, 13.0, 66.0, 36.0];
+        for y in 1..61 { for x in 3..92 {
+            let k = (0.5 - edge(x as f32 + 0.5, y as f32 + 0.5, i, 9.0) / 12.0 * 0.5).clamp(0.0, 1.0);
+            let mut want = u32::MAX;
+            over(&mut want, [0, 0, 0, 200], (k * k * (3.0 - 2.0 * k) * 256.0) as u32);
+            assert!((want & 255).abs_diff(v[y * 100 + x] & 255) <= 1, "{x},{y}");
+        } }
     }
 }

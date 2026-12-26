@@ -12,12 +12,15 @@ pub type Color = [u8; 4];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Cut { /** Runs past its box. */ No, End, Middle, /** Up to this many lines. */ Wrap(usize) }
+#[derive(Clone)]
 pub struct Text { pub text: String, pub size: f32, pub bold: bool, pub color: Color, pub cut: Cut, pub center: bool, /** Points per line, or 0 for the font's own. */ pub line: f32 }
 
 /// A text field's contents, and where they ended up.
+#[derive(Clone)]
 pub struct Field { pub text: String, hint: String, size: f32, color: Color, dim: Color, select: Color, sel: (usize, usize), pre: std::ops::Range<usize>, pub focused: bool, pub secret: bool, /** Places the caret can be: byte in the drawn text, and points from the left. */ stops: Vec<(usize, f32)>, shift: f32, /** The caret, for the input method. */ pub caret: Rect }
 
 /// `S` is what a press does: the program's own command type, so a frame needs no boxed closures.
+#[derive(Clone)]
 pub struct El<S> {
     pub key: String, pub label: String, pub action: Option<S>, pub text: Option<Text>, pub pic: Option<(Rc<Pixels>, Color)>, pub field: Option<Box<Field>>, pub kids: Vec<El<S>>,
     row: bool, w: Option<f32>, h: Option<f32>, full: (bool, bool), max_h: f32, grow: f32, gap: f32, /** Left, top, right, bottom. */ pad: Rect, center: (bool, bool),
@@ -100,6 +103,8 @@ impl<S> El<S> {
     pub fn still(mut self, hot: &str) -> Self {
         if let Some(h) = self.hover.take() && !hot.is_empty() && self.key == hot { self.fill = h; }
         self.action = None;
+        self.key.clear();
+        if let Some(f) = &mut self.field { f.focused = false; }
         self.kids = self.kids.into_iter().map(|k| k.still(hot)).collect();
         self
     }
