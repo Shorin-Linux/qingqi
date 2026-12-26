@@ -73,7 +73,7 @@ pub fn of_file(path: &std::path::Path, name: &str, m: &std::fs::Metadata) -> &'s
     use std::io::Read;
     let by_name = of_name(name);
     // Only regular files: opening a pipe would hang. Remote files would each cost a round trip.
-    if by_name != UNKNOWN || !m.is_file() || m.len() == 0 || path.starts_with("/run/user") { return by_name; }
+    if by_name != UNKNOWN || !m.is_file() || m.len() == 0 || crate::remote::is_remote(path) { return by_name; }
     let mut b = [0u8; 512];
     let Ok(n) = std::fs::File::open(path).and_then(|mut f| f.read(&mut b)) else { return by_name };
     let b = &b[..n];

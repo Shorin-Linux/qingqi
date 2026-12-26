@@ -6,7 +6,9 @@ pub mod list;
 pub mod mime;
 pub mod ops;
 pub mod places;
+pub mod remote;
 pub mod theme;
+pub mod thumbs;
 pub mod watch;
 
 use std::path::{Path, PathBuf};
