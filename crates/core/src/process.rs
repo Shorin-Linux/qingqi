@@ -11,6 +11,7 @@ use crate::ops::Progress;
 /// Runs `c` to its end, or until the job is cancelled. `tick` runs now and then with its process id,
 /// `line` for each line it prints. Returns whether it succeeded and the end of what it printed.
 pub fn run(c: &mut Command, input: &str, p: &Progress, tick: impl Fn(u32), line: impl Fn(&str) + Sync) -> io::Result<(bool, String)> {
+    die_with_us(c);
     let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| io::Error::new(e.kind(), format!("{}：{e}", c.get_program().to_string_lossy())))?;
     if let Some(mut i) = child.stdin.take() { i.write_all(input.as_bytes()).ok(); }
     let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
@@ -36,6 +37,24 @@ pub fn run(c: &mut Command, input: &str, p: &Progress, tick: impl Fn(u32), line:
         };
         Ok((status.success(), format!("{}\n{}", a.join().unwrap_or_default(), b.join().unwrap_or_default())))
     })
+}
+
+/// Has the kernel stop `c` when the thread that starts it ends, which covers mifm being killed or crashing.
+/// That thread has to wait for `c`, as `run` does.
+fn die_with_us(c: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe extern "C" { fn prctl(option: i32, ...) -> i32; }
+    const PR_SET_PDEATHSIG: i32 = 1;
+    let us = std::process::id();
+    // SAFETY: only makes system calls, which is all that's allowed between fork and exec.
+    unsafe {
+        c.pre_exec(move || {
+            if prctl(PR_SET_PDEATHSIG, 9 as std::ffi::c_ulong) != 0 { return Err(io::Error::last_os_error()); }
+            // Already gone, before the kernel was told.
+            if std::os::unix::process::parent_id() != us { return Err(io::ErrorKind::Interrupted.into()); }
+            Ok(())
+        });
+    }
 }
 
 /// How much a process has read so far.
