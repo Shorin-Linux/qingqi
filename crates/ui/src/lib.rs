@@ -5,4 +5,6 @@ pub mod edit;
 pub mod el;
 pub mod font;
 pub mod gpu;
+pub mod keys;
 pub mod paint;
+pub mod window;
