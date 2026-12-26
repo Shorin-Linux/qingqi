@@ -4,7 +4,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-struct Dir { path: String, size: i32, scale: i32, min: i32, max: i32 }
+struct Dir { path: String, size: i32, scale: i32, min: i32, max: i32, /** Where it really is. Themes list many folders that aren't there. */ at: OnceCell<Vec<PathBuf>> }
 struct Theme { roots: Vec<PathBuf>, dirs: Vec<Dir>, parents: Vec<String> }
 
 pub struct Icons { name: String, chain: OnceCell<Vec<Theme>>, found: RefCell<HashMap<(String, i32), Option<PathBuf>>> }
@@ -17,7 +17,7 @@ fn read(name: &str) -> Option<Theme> {
     let (mut t, mut head) = (Theme { roots, dirs: vec![], parents: vec![] }, true);
     let mut kind = "Threshold";
     for l in text.lines() {
-        if let Some(s) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) { head = s == "Icon Theme"; kind = "Threshold"; if !head { t.dirs.push(Dir { path: s.into(), size: 0, scale: 1, min: 0, max: 0 }); } continue; }
+        if let Some(s) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) { head = s == "Icon Theme"; kind = "Threshold"; if !head { t.dirs.push(Dir { path: s.into(), size: 0, scale: 1, min: 0, max: 0, at: OnceCell::new() }); } continue; }
         let Some((k, v)) = l.split_once('=') else { continue };
         if head { if k.trim() == "Inherits" { t.parents = v.split(',').map(|p| p.trim().into()).collect(); } continue; }
         let (Some(d), n) = (t.dirs.last_mut(), v.trim().parse().unwrap_or(0)) else { continue };
@@ -66,7 +66,7 @@ impl Icons {
             for d in &t.dirs {
                 let off = if want < d.min * d.scale { d.min * d.scale - want } else if want > d.max * d.scale { want - d.max * d.scale } else { 0 };
                 if best.as_ref().is_some_and(|b| b.0 <= off) { continue; }
-                if let Some(f) = t.roots.iter().flat_map(|r| ["svg", "png"].map(|x| r.join(&d.path).join(format!("{n}.{x}")))).find(|f| f.exists()) { best = Some((off, f)); }
+                if let Some(f) = d.at.get_or_init(|| t.roots.iter().map(|r| r.join(&d.path)).filter(|p| p.is_dir()).collect()).iter().flat_map(|p| ["svg", "png"].map(|x| p.join(format!("{n}.{x}")))).find(|f| f.exists()) { best = Some((off, f)); }
             }
             if let Some((_, f)) = best { return Some(f); }
         }
