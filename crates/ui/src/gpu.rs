@@ -15,6 +15,7 @@ struct Texture { image: vk::Image, view: vk::ImageView, memory: vk::DeviceMemory
 
 pub struct Gpu {
     _entry: ash::Entry,
+    lib: *mut c_void,
     instance: ash::Instance,
     card: vk::PhysicalDevice,
     device: ash::Device,
@@ -95,7 +96,7 @@ impl Gpu {
             let layout = device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push), None).map_err(e("layout"))?;
             let pipeline = pipeline(&device, layout)?;
             let mut g = Gpu {
-                _entry: entry, instance, card, queue, surfaces, surface, swap, chain: vk::SwapchainKHR::null(), views: vec![], images: vec![], drawn: vec![],
+                _entry: entry, lib: h, instance, card, queue, surfaces, surface, swap, chain: vk::SwapchainKHR::null(), views: vec![], images: vec![], drawn: vec![],
                 ready: device.create_semaphore(&Default::default(), None).map_err(e("semaphore"))?, fence: device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(e("fence"))?,
                 pool, cmd, sets, set_pool, set, sampler, layout, pipeline, buffer: (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut(), 0), textures: vec![], fresh: true, size, device,
             };
@@ -261,6 +262,8 @@ impl Drop for Gpu {
             d.destroy_device(None);
             self.surfaces.destroy_surface(self.surface, None);
             self.instance.destroy_instance(None);
+            // Its threads are gone by now, so the driver itself can go too.
+            libc::dlclose(self.lib);
         }
     }
 }

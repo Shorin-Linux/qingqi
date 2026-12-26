@@ -57,6 +57,7 @@ fn main() {
     let top = xs.get_toplevel(&q, ());
     top.set_app_id("bowu-ui-test".into());
     top.set_title("bowu-ui-test".into());
+    if std::env::var_os("MAX").is_some() { top.set_fullscreen(None); }
     surface.commit();
     let mut s = S { scale: 120, size: (1000, 740), ..S::default() };
     while !s.ready { queue.blocking_dispatch(&mut s).unwrap(); }
@@ -117,6 +118,8 @@ fn main() {
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u); }
     println!("cpu so far {} ms", (u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000 + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1000);
     common::mem("scrolling");
+    bowu_core::memory::release();
+    common::mem("dropped, gpu on");
     drop(b);
     // Back to a CPU frame, so nothing on screen belongs to the driver any more.
     let b = by_cpu(&mut s, &mut p, 0.0, false);
@@ -128,5 +131,11 @@ fn main() {
     queue.roundtrip(&mut s).unwrap();
     unsafe { libc::malloc_trim(0); }
     common::mem("gpu let go");
+    bowu_core::memory::release();
+    common::mem("pages dropped");
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let mut libs: Vec<&str> = maps.lines().filter_map(|l| l.split('/').next_back().filter(|n| n.contains(".so"))).collect();
+    libs.dedup();
+    println!("still mapped: {}", libs.join(" "));
     std::thread::sleep(Duration::from_millis(500));
 }
