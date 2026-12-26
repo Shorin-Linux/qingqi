@@ -24,13 +24,15 @@ pub struct El<S> {
     /// Out of the flow: distances from the left, top, right and bottom.
     pin: Option<[Option<f32>; 4]>,
     fill: Color, hover: Option<Color>, press: Option<Color>, border: Option<(Color, f32)>, shadow: f32, radius: f32,
+    /// How far it has appeared, up to 1.
+    shown: f32,
     /// How far it's scrolled, if it scrolls.
     pub scroll: Option<f32>, pub content: f32,
     pub rect: Rect,
 }
 
 pub fn el<S>() -> El<S> {
-    El { key: String::new(), label: String::new(), action: None, text: None, pic: None, field: None, kids: vec![], row: false, w: None, h: None, full: (false, false), max_h: f32::MAX, grow: 0.0, gap: 0.0, pad: [0.0; 4], center: (false, false), pin: None, fill: [0; 4], hover: None, press: None, border: None, shadow: 0.0, radius: 0.0, scroll: None, content: 0.0, rect: [0.0; 4] }
+    El { key: String::new(), label: String::new(), action: None, text: None, pic: None, field: None, kids: vec![], row: false, w: None, h: None, full: (false, false), max_h: f32::MAX, grow: 0.0, gap: 0.0, pad: [0.0; 4], center: (false, false), pin: None, fill: [0; 4], hover: None, press: None, border: None, shadow: 0.0, radius: 0.0, shown: 1.0, scroll: None, content: 0.0, rect: [0.0; 4] }
 }
 pub fn col<S>() -> El<S> { el() }
 pub fn row<S>() -> El<S> { El { row: true, ..el() } }
@@ -86,6 +88,8 @@ impl<S> El<S> {
     pub fn ring(mut self, c: Color, w: f32) -> Self { self.border = Some((c, w)); self }
     pub fn press(mut self, c: Color) -> Self { self.press = Some(c); self }
     pub fn shadow(mut self, v: f32) -> Self { self.shadow = v; self }
+    /// Below 1 it's fainter, and a little higher than its place.
+    pub fn shown(mut self, v: f32) -> Self { self.shown = v; self }
     pub fn radius(mut self, v: f32) -> Self { self.radius = v; self }
     pub fn scroll(mut self, at: f32) -> Self { self.scroll = Some(at); self }
     pub fn bold(mut self) -> Self { if let Some(t) = &mut self.text { t.bold = true; } self }
@@ -186,7 +190,7 @@ impl<S> El<S> {
 
     pub fn paint(&self, p: &mut Painter, k: f32, hot: &str, down: bool) {
         let r = self.rect.map(|v| (v * k).round());
-        let c = p.clip;
+        let (c, from) = (p.clip, p.quads.len());
         // Shadows and pinned children may reach outside, plain content doesn't.
         if self.scroll.is_some() && (r[1] >= c[3] || r[1] + r[3] <= c[1]) { return; }
         if self.shadow > 0.0 { p.shadow([r[0], r[1] + self.shadow * k / 4.0, r[2], r[3]], self.radius * k, self.shadow * k, [0, 0, 0, 102]); }
@@ -218,6 +222,10 @@ impl<S> El<S> {
         if self.scroll.is_some() { p.clip = [c[0].max(r[0]), c[1].max(r[1]), c[2].min(r[0] + r[2]), c[3].min(r[1] + r[3])]; }
         for e in &self.kids { e.paint(p, k, hot, down); }
         p.clip = c;
+        if self.shown < 1.0 {
+            let up = ((1.0 - self.shown) * 8.0 * k).round();
+            for q in &mut p.quads[from..] { q.rect[1] -= up; q.color[3] = (q.color[3] as f32 * self.shown) as u8; }
+        }
     }
 }
 

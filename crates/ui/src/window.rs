@@ -81,7 +81,7 @@ pub struct Window {
     conn: Connection, q: QueueHandle<Window>, globals: GlobalList,
     surface: wl_surface::WlSurface, view: Option<WpViewport>, top: xdg_toplevel::XdgToplevel,
     seats: Vec<(u32, wl_seat::WlSeat, Seat)>, active: usize,
-    size: (i32, i32), scale: u32, configured: bool, /** The compositor waits for a commit. */ acked: bool, dirty: bool, waiting: bool, closed: bool,
+    size: (i32, i32), scale: u32, configured: bool, /** The compositor waits for a commit. */ acked: bool, dirty: bool, brief: bool, waiting: bool, closed: bool,
     buffers: Vec<Buffer>,
     gpu: Option<Gpu>, coming: Option<mpsc::Receiver<Result<Gpu, String>>>, no_gpu: bool, /** Recent frames, to tell movement from a single change. */ streak: u32, last: Instant, idle: bool, /** What's on screen: its parts, the atlas they refer to and the size. */ shown: (Vec<Quad>, u32, (u32, u32)), /** The driver was in use, or this is the start, so there's much to give back. */ heavy: bool, began: Option<Instant>,
     events: Vec<Event>, waker: Waker, timer: Option<Instant>, sent: mpsc::Sender<Event>, inbox: mpsc::Receiver<Event>, next: u64,
@@ -313,6 +313,8 @@ impl Window {
     /// Nobody has seen the last frame for a while: another workspace, or covered.
     pub fn is_hidden(&self) -> bool { self.waiting && self.began.is_some_and(|t| t.elapsed() > HIDDEN) }
     pub fn redraw(&mut self) { self.dirty = true; }
+    /// For an animation too short and small to start the GPU for.
+    pub fn redraw_briefly(&mut self) { (self.dirty, self.brief) = (true, true); }
     pub fn close(&mut self) { self.closed = true; }
     pub fn waker(&self) -> Waker { self.waker.clone() }
     pub fn mods(&self) -> Mods { self.seats.get(self.active).map(|s| s.2.mods).unwrap_or_default() }
@@ -432,7 +434,8 @@ impl Window {
         // Much of what might have changed something didn't. An animation still needs its next frame.
         if !self.dirty && self.coming.is_none() && self.shown.1 == p.epoch && self.shown.2 == size && self.shown.0 == p.quads { if std::mem::take(&mut self.acked) { self.surface.commit(); } return; }
         self.acked = false;
-        self.streak = if now - self.last < FRESH { self.streak + 1 } else { 0 };
+        let brief = std::mem::take(&mut self.brief);
+        self.streak = if now - self.last >= FRESH { 0 } else if brief { self.streak } else { self.streak + 1 };
         (self.last, self.idle, self.began) = (now, false, Some(now));
         let new = changed(&self.shown, p, size);
         self.shown.0.clone_from(&p.quads);
@@ -568,7 +571,7 @@ pub fn run<A: Program>(id: &str, title: &str, size: (i32, i32), min: (i32, i32),
     let waker = Waker(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
     let (sent, inbox) = mpsc::channel();
     let mut w = Window {
-        conn: conn.clone(), q: q.clone(), globals, surface, view, top, seats: vec![], active: 0, size, scale: 120, configured: false, acked: false, dirty: true, waiting: false, closed: false, buffers: vec![],
+        conn: conn.clone(), q: q.clone(), globals, surface, view, top, seats: vec![], active: 0, size, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
         gpu: None, coming: None, no_gpu: std::env::var_os("BOWU_CPU").is_some(), streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], waker, timer: None, sent, inbox, next: 0,
         click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, ghost: None,
     };
