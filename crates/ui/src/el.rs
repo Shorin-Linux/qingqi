@@ -1,0 +1,236 @@
+//! Boxes, rows and columns: described anew for every frame, laid out in points, painted in pixels.
+
+use crate::font::Style;
+use crate::paint::Painter;
+
+pub type Rect = [f32; 4];
+pub type Color = [u8; 4];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cut { /** Runs past its box. */ No, End, Middle, /** Up to this many lines. */ Wrap(usize) }
+pub struct Text { pub text: String, pub size: f32, pub bold: bool, pub color: Color, pub cut: Cut, pub center: bool }
+
+/// `S` is what a press does: the program's own command type, so a frame needs no boxed closures.
+pub struct El<S> {
+    pub key: String, pub label: String, pub action: Option<S>, pub text: Option<Text>, pub kids: Vec<El<S>>,
+    row: bool, w: Option<f32>, h: Option<f32>, full: (bool, bool), max_h: f32, grow: f32, gap: f32, /** Left, top, right, bottom. */ pad: Rect, center: (bool, bool),
+    /// Out of the flow: distances from the left, top, right and bottom.
+    pin: Option<[Option<f32>; 4]>,
+    fill: Color, hover: Option<Color>, border: Option<Color>, shadow: f32, radius: f32,
+    /// How far it's scrolled, if it scrolls.
+    pub scroll: Option<f32>, pub content: f32,
+    pub rect: Rect,
+}
+
+pub fn el<S>() -> El<S> {
+    El { key: String::new(), label: String::new(), action: None, text: None, kids: vec![], row: false, w: None, h: None, full: (false, false), max_h: f32::MAX, grow: 0.0, gap: 0.0, pad: [0.0; 4], center: (false, false), pin: None, fill: [0; 4], hover: None, border: None, shadow: 0.0, radius: 0.0, scroll: None, content: 0.0, rect: [0.0; 4] }
+}
+pub fn col<S>() -> El<S> { el() }
+pub fn row<S>() -> El<S> { El { row: true, ..el() } }
+pub fn text<S>(t: impl Into<String>, size: f32, color: Color) -> El<S> { El { text: Some(Text { text: t.into(), size, bold: false, color, cut: Cut::No, center: false }), ..el() } }
+
+impl<S> El<S> {
+    pub fn key(mut self, k: impl Into<String>) -> Self { self.key = k.into(); self }
+    pub fn label(mut self, k: impl Into<String>) -> Self { self.label = k.into(); self }
+    pub fn on_press(mut self, a: S) -> Self { self.action = Some(a); self }
+    pub fn child(mut self, k: El<S>) -> Self { self.kids.push(k); self }
+    pub fn children(mut self, k: impl IntoIterator<Item = El<S>>) -> Self { self.kids.extend(k); self }
+    pub fn w(mut self, v: f32) -> Self { self.w = Some(v); self }
+    pub fn h(mut self, v: f32) -> Self { self.h = Some(v); self }
+    pub fn size(self, w: f32, h: f32) -> Self { self.w(w).h(h) }
+    pub fn w_full(mut self) -> Self { self.full.0 = true; self }
+    pub fn h_full(mut self) -> Self { self.full.1 = true; self }
+    pub fn max_h(mut self, v: f32) -> Self { self.max_h = v; self }
+    pub fn grow(mut self, v: f32) -> Self { self.grow = v; self }
+    pub fn gap(mut self, v: f32) -> Self { self.gap = v; self }
+    pub fn px(mut self, v: f32) -> Self { (self.pad[0], self.pad[2]) = (v, v); self }
+    pub fn py(mut self, v: f32) -> Self { (self.pad[1], self.pad[3]) = (v, v); self }
+    pub fn padding(self, v: f32) -> Self { self.px(v).py(v) }
+    pub fn pl(mut self, v: f32) -> Self { self.pad[0] = v; self }
+    pub fn pr(mut self, v: f32) -> Self { self.pad[2] = v; self }
+    pub fn pt(mut self, v: f32) -> Self { self.pad[1] = v; self }
+    pub fn pb(mut self, v: f32) -> Self { self.pad[3] = v; self }
+    pub fn center_x(mut self) -> Self { self.center.0 = true; self }
+    pub fn center_y(mut self) -> Self { self.center.1 = true; self }
+    pub fn center(self) -> Self { self.center_x().center_y() }
+    pub fn pin(mut self, l: Option<f32>, t: Option<f32>, r: Option<f32>, b: Option<f32>) -> Self { self.pin = Some([l, t, r, b]); self }
+    pub fn fill(mut self, c: Color) -> Self { self.fill = c; self }
+    pub fn hover(mut self, c: Color) -> Self { self.hover = Some(c); self }
+    pub fn border(mut self, c: Color) -> Self { self.border = Some(c); self }
+    pub fn shadow(mut self, v: f32) -> Self { self.shadow = v; self }
+    pub fn radius(mut self, v: f32) -> Self { self.radius = v; self }
+    pub fn scroll(mut self, at: f32) -> Self { self.scroll = Some(at); self }
+    pub fn bold(mut self) -> Self { if let Some(t) = &mut self.text { t.bold = true; } self }
+    pub fn cut(mut self, c: Cut) -> Self { if let Some(t) = &mut self.text { t.cut = c; } self }
+    pub fn text_center(mut self) -> Self { if let Some(t) = &mut self.text { t.center = true; } self }
+
+    fn flow(&self) -> impl Iterator<Item = &El<S>> { self.kids.iter().filter(|k| k.pin.is_none()) }
+
+    /// The size it wants when it can have at most `room` points across.
+    fn measure(&self, p: &mut Painter, k: f32, room: f32) -> (f32, f32) {
+        let w = self.w.unwrap_or(if self.full.0 { room } else { f32::NAN });
+        let (pw, ph) = (self.pad[0] + self.pad[2], self.pad[1] + self.pad[3]);
+        let inner = (if w.is_nan() { room } else { w } - pw).max(0.0);
+        let (nw, nh) = if let Some(t) = &self.text {
+            let st = style(t, k);
+            let lines = fit(p, &t.text, st, inner * k, t.cut);
+            let wide = lines.iter().map(|l| p.line(l, st).width).fold(0.0, f32::max) / k;
+            (wide.min(inner), lines.len() as f32 * p.fonts.line(st).1 / k)
+        } else {
+            let n = self.flow().count();
+            let gaps = self.gap * n.saturating_sub(1) as f32;
+            if self.row {
+                let s = self.across(p, k, inner, !w.is_nan());
+                let tall = self.flow().zip(&s).map(|(c, s)| c.measure(p, k, *s).1).fold(0.0, f32::max);
+                (s.iter().sum::<f32>() + gaps, tall)
+            } else { self.flow().fold((0.0, gaps), |a, c| { let s = c.measure(p, k, inner); (s.0.max(a.0), a.1 + s.1) }) }
+        };
+        (if w.is_nan() { (nw + pw).min(room) } else { w }, self.h.unwrap_or(nh + ph).min(self.max_h))
+    }
+
+    /// How wide each child of a row is. Growing ones share what the others leave.
+    fn across(&self, p: &mut Painter, k: f32, room: f32, share: bool) -> Vec<f32> {
+        let n = self.flow().count();
+        let mut left = room - self.gap * n.saturating_sub(1) as f32;
+        let mut out: Vec<f32> = self.flow().map(|c| if c.grow > 0.0 && share { 0.0 } else { let w = c.measure(p, k, left.max(0.0)).0; left -= w; w }).collect();
+        let all: f32 = self.flow().map(|c| c.grow).sum();
+        if share && all > 0.0 { for (o, c) in out.iter_mut().zip(self.flow()) { if c.grow > 0.0 { *o = left.max(0.0) * c.grow / all; } } }
+        out
+    }
+
+    pub fn layout(&mut self, p: &mut Painter, k: f32, r: Rect) {
+        self.rect = r;
+        let i = [r[0] + self.pad[0], r[1] + self.pad[1], (r[2] - self.pad[0] - self.pad[2]).max(0.0), (r[3] - self.pad[1] - self.pad[3]).max(0.0)];
+        let gaps = self.gap * self.flow().count().saturating_sub(1) as f32;
+        let sizes: Vec<(f32, f32)> = if self.row {
+            let ws = self.across(p, k, i[2], true);
+            self.flow().zip(ws).map(|(c, w)| (w, if c.full.1 { i[3] } else { c.measure(p, k, w).1 })).collect()
+        } else {
+            let mut v: Vec<(f32, f32)> = self.flow().map(|c| { let s = c.measure(p, k, i[2]); if c.grow > 0.0 { (s.0, 0.0) } else { s } }).collect();
+            let (used, all) = (v.iter().map(|s| s.1).sum::<f32>() + gaps, self.flow().map(|c| c.grow).sum::<f32>());
+            for (s, c) in v.iter_mut().zip(self.flow()) { if c.grow > 0.0 { s.1 = (i[3] - used).max(0.0) * c.grow / all; } }
+            v
+        };
+        let (main, cross) = if self.row { (0, 1) } else { (1, 0) };
+        let get = |s: (f32, f32), a| if a == 0 { s.0 } else { s.1 };
+        let total = sizes.iter().map(|s| get(*s, main)).sum::<f32>() + gaps;
+        self.content = total + self.pad[1] + self.pad[3];
+        let on = [self.center.0, self.center.1];
+        let mut at = i[main] + if on[main] { ((i[main + 2] - total) / 2.0).max(0.0) } else { 0.0 };
+        if let Some(s) = &mut self.scroll { *s = s.clamp(0.0, (self.content - r[3]).max(0.0)); at -= *s; }
+        let mut sizes = sizes.into_iter();
+        for c in &mut self.kids {
+            if let Some([l, t, rt, b]) = c.pin {
+                let s = c.measure(p, k, r[2] - l.unwrap_or(0.0) - rt.unwrap_or(0.0));
+                let one = |a: Option<f32>, z: Option<f32>, room: f32, own: f32| match (a, z) { (Some(a), Some(z)) => (a, room - a - z), (None, Some(z)) => (room - z - own, own), (a, None) => (a.unwrap_or(0.0), own) };
+                let ((x, w), (y, h)) = (one(l, rt, r[2], s.0), one(t, b, r[3], s.1));
+                c.layout(p, k, [r[0] + x, r[1] + y, w, h]);
+                continue;
+            }
+            let s = sizes.next().unwrap();
+            let mut q = [0.0, 0.0, s.0, s.1];
+            q[main] = at;
+            q[cross] = i[cross] + if on[cross] { (i[cross + 2] - get(s, cross)) / 2.0 } else { 0.0 };
+            at += get(s, main) + self.gap;
+            c.layout(p, k, q);
+        }
+    }
+
+    /// The topmost pressable, scrolling or keyed thing under a point that `want` accepts.
+    pub fn hit(&self, x: f32, y: f32, want: &impl Fn(&El<S>) -> bool) -> Option<&El<S>> {
+        let r = self.rect;
+        let inside = x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3];
+        if self.scroll.is_some() && !inside { return None; }
+        self.kids.iter().rev().find_map(|c| c.hit(x, y, want)).or_else(|| (inside && want(self)).then_some(self))
+    }
+
+    pub fn paint(&self, p: &mut Painter, k: f32, hot: &str) {
+        let r = self.rect.map(|v| (v * k).round());
+        let c = p.clip;
+        // Shadows and pinned children may reach outside, plain content doesn't.
+        if self.scroll.is_some() && (r[1] >= c[3] || r[1] + r[3] <= c[1]) { return; }
+        if self.shadow > 0.0 { p.shadow([r[0], r[1] + self.shadow * k / 4.0, r[2], r[3]], self.radius * k, self.shadow * k, [0, 0, 0, 102]); }
+        p.rect(r, self.radius * k, self.fill);
+        if let Some(h) = self.hover && !hot.is_empty() && self.key == hot { p.rect(r, self.radius * k, h); }
+        if let Some(b) = self.border { p.outline(r, self.radius * k, k.round().max(1.0), b); }
+        if let Some(t) = &self.text {
+            let st = style(t, k);
+            let (up, high) = p.fonts.line(st);
+            for (i, s) in fit(p, &t.text, st, r[2] - (self.pad[0] + self.pad[2]) * k, t.cut).iter().enumerate() {
+                let l = p.line(s, st);
+                p.text(&l, st, r[0] + self.pad[0] * k + if t.center { ((r[2] - l.width) / 2.0).max(0.0) } else { 0.0 }, r[1] + self.pad[1] * k + up + high * i as f32, t.color);
+            }
+        }
+        if self.scroll.is_some() { p.clip = [c[0].max(r[0]), c[1].max(r[1]), c[2].min(r[0] + r[2]), c[3].min(r[1] + r[3])]; }
+        for e in &self.kids { e.paint(p, k, hot); }
+        p.clip = c;
+    }
+}
+
+fn style(t: &Text, k: f32) -> Style { Style { size: (t.size * k * 64.0) as i32, bold: t.bold } }
+
+/// Splits or shortens text to fit `room` pixels.
+pub fn fit(p: &mut Painter, s: &str, st: Style, room: f32, cut: Cut) -> Vec<String> {
+    let room = room + 0.5;
+    if let Cut::Wrap(most) = cut {
+        let mut out = vec![];
+        for part in s.split('\n') {
+            let mut rest = part;
+            loop {
+                if out.len() + 1 >= most { out.extend(fit(p, rest, st, room, Cut::End)); return out; }
+                let l = p.line(rest, st);
+                if l.width <= room { out.push(rest.into()); break; }
+                // At a space if there's one far enough along, otherwise anywhere, but always moving on.
+                let first = rest.chars().next().map_or(0, char::len_utf8);
+                let end = starts(&l, rest.len()).filter(|g| g.1 <= room).map(|g| g.0).max().unwrap_or(0).max(first);
+                let at = rest[..end].rfind(' ').map(|i| i + 1).filter(|i| *i * 2 > end).unwrap_or(end);
+                out.push(rest[..at].trim_end().into());
+                rest = &rest[at..];
+                if rest.is_empty() { break; }
+            }
+        }
+        return out;
+    }
+    let l = p.line(s, st);
+    if cut == Cut::No || l.width <= room { return vec![s.into()]; }
+    let left = (room - p.line("…", st).width).max(0.0);
+    let (head, tail) = if cut == Cut::Middle { (left * 0.6, left * 0.4) } else { (left, 0.0) };
+    let a = starts(&l, s.len()).filter(|g| g.1 <= head).map(|g| g.0).max().unwrap_or(0);
+    let b = if cut == Cut::Middle { starts(&l, s.len()).filter(|g| l.width - g.1 <= tail).map(|g| g.0).min().unwrap_or(s.len()).max(a) } else { s.len() };
+    vec![format!("{}…{}", &s[..a], &s[b..])]
+}
+
+/// Each place the text can be cut, with the width before it.
+fn starts(l: &crate::paint::Line, len: usize) -> impl Iterator<Item = (usize, f32)> { l.glyphs.iter().map(|g| (g.at as usize, g.x)).chain([(len, l.width)]) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn lay(mut e: El<u8>, w: f32, h: f32) -> El<u8> { let mut p = Painter::new("sans-serif"); p.begin(w, h); e.layout(&mut p, 1.0, [0.0, 0.0, w, h]); e }
+
+    #[test]
+    fn rows_share_what_is_left() {
+        let e = lay(row().px(10.0).gap(5.0).center_y().child(el().size(20.0, 20.0)).child(el().grow(1.0).h(10.0)).child(el().grow(2.0).h_full()), 150.0, 40.0);
+        assert_eq!(e.kids.iter().map(|k| k.rect).collect::<Vec<_>>(), [[10.0, 10.0, 20.0, 20.0], [35.0, 15.0, 100.0 / 3.0, 10.0], [35.0 + 100.0 / 3.0 + 5.0, 0.0, 200.0 / 3.0, 40.0]]);
+    }
+    #[test]
+    fn columns_scroll_and_pins_float() {
+        let e = lay(col().child(el().w_full().h(30.0)).child(col().w_full().grow(1.0).scroll(999.0).children((0..10).map(|i| el().key(format!("{i}")).w_full().h(20.0).on_press(i)))).child(el().size(8.0, 8.0).pin(None, None, Some(2.0), Some(3.0))), 100.0, 130.0);
+        assert_eq!((e.kids[1].rect, e.kids[1].scroll), ([0.0, 30.0, 100.0, 100.0], Some(100.0)));
+        assert_eq!(e.kids[2].rect, [90.0, 119.0, 8.0, 8.0]);
+        assert_eq!(e.hit(5.0, 35.0, &|e| e.action.is_some()).unwrap().key, "5");
+        assert!(e.hit(5.0, 10.0, &|e| e.action.is_some()).is_none());
+    }
+    #[test]
+    fn long_names_are_cut_where_asked() {
+        let mut p = Painter::new("sans-serif");
+        let st = Style { size: 14 * 64, bold: false };
+        let s = "一个特别长的文件名 with words 报告最终版.txt";
+        let m = fit(&mut p, s, st, 150.0, Cut::Middle);
+        assert!(m[0].starts_with("一个") && m[0].contains('…') && m[0].ends_with(".txt"), "{m:?}");
+        let w = fit(&mut p, s, st, 100.0, Cut::Wrap(3));
+        assert_eq!(w.len(), 3);
+        for l in m.iter().chain(&w) { let room = if m.contains(l) { 151.0 } else { 101.0 }; assert!(p.line(l, st).width <= room, "{l}"); }
+        assert_eq!(fit(&mut p, "窄", st, 1.0, Cut::Wrap(9)), ["窄"]);
+    }
+}

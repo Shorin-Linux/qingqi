@@ -66,7 +66,7 @@ impl Gpu {
             let sym = |n: &CStr| libc::dlsym(h, n.as_ptr());
             // Drivers speak an older dialect until told the loader's version.
             let v = sym(c"vk_icdNegotiateLoaderICDInterfaceVersion");
-            if !v.is_null() { let f: unsafe extern "system" fn(*mut u32) -> vk::Result = std::mem::transmute(v); let mut n = 5; f(&mut n); }
+            if !v.is_null() { let f: unsafe extern "system" fn(*mut u32) -> vk::Result = std::mem::transmute(v); let mut n = 5; if f(&mut n) != vk::Result::SUCCESS { return Err("the driver is too old".into()); } }
             let get = sym(c"vk_icdGetInstanceProcAddr");
             if get.is_null() { return Err("not a driver".into()); }
             let entry = ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: std::mem::transmute::<*mut c_void, vk::PFN_vkGetInstanceProcAddr>(get) });

@@ -1,6 +1,8 @@
 //! The parts of a user interface bowu needs, and nothing else. Memory comes first: fonts are mapped by
 //! the system's libraries, glyphs live in one small atlas, and nothing off screen is kept.
 
+pub mod edit;
+pub mod el;
 pub mod font;
 pub mod gpu;
 pub mod paint;
