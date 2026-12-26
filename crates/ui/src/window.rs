@@ -49,8 +49,8 @@ pub trait Program {
     fn event(&mut self, e: Event, w: &mut Window);
     /// Describes the frame, in pixels. `scale` is pixels per point.
     fn draw(&mut self, p: &mut Painter, w: &mut Window, size: (f32, f32), scale: f32);
-    /// Paints what follows the pointer during a drag, and says how big that is in pixels.
-    fn drag_image(&mut self, _: &mut Painter, _: f32) -> (f32, f32) { (0.0, 0.0) }
+    /// Paints what follows the pointer during a drag. Says how big that is, and where it starts from the pointer, in points.
+    fn drag_image(&mut self, _: &mut Painter, _: f32) -> [f32; 4] { [0.0; 4] }
     /// Nothing has happened for a while, and the graphics driver is gone.
     fn idle(&mut self) {}
 }
@@ -89,8 +89,8 @@ pub struct Window {
     /// What we put on the clipboard, and what we're dragging.
     own: Option<(wl_data_source::WlDataSource, Arc<Formats>)>, dragging: Option<wl_data_source::WlDataSource>,
     ime: Option<[f32; 4]>, drop_move: bool,
-    /// The picture beside the pointer during a drag, and whether it's still to be drawn.
-    ghost: Option<(wl_surface::WlSurface, Option<WpViewport>, bool)>,
+    /// The picture beside the pointer during a drag, and what it was drawn from.
+    ghost: Option<(wl_surface::WlSurface, Option<WpViewport>, Vec<Quad>)>,
 }
 
 /// Frames this close together are movement. Folder changes and progress come slower, and don't need the GPU.
@@ -141,7 +141,11 @@ impl Dispatch<wl_pointer::WlPointer, u32> for Window {
         let (cursor, t) = (s.cursor, &mut s.seats[i].2);
         match e {
             E::Enter { serial, surface_x, surface_y, .. } => { (t.enter, t.at) = (serial, (surface_x as f32, surface_y as f32)); if let Some(d) = &t.shape { d.set_shape(serial, cursor); } s.events.push(Event::Motion(surface_x as f32, surface_y as f32)); }
-            E::Leave { .. } => s.events.push(Event::Leave),
+            E::Leave { .. } => {
+                // A drag takes the pointer away, and niri puts the arrow back then.
+                if s.dragging.is_some() && let Some(d) = &t.shape { d.set_shape(t.enter, Cursor::Grabbing); }
+                s.events.push(Event::Leave);
+            }
             E::Motion { surface_x, surface_y, .. } => {
                 t.at = (surface_x as f32, surface_y as f32);
                 // Only the newest place matters.
@@ -266,7 +270,7 @@ impl Dispatch<wl_data_source::WlDataSource, Arc<Formats>> for Window {
             E::Send { mime_type, fd } => { let f = f.clone(); std::thread::spawn(move || if let Some((_, d)) = f.iter().find(|x| x.0 == mime_type) { std::fs::File::from(fd).write_all(d).ok(); }); }
             E::Cancelled | E::DndFinished => {
                 w.destroy();
-                if s.dragging.as_ref() == Some(w) { s.dragging = None; s.drop_ghost(); s.events.push(Event::DragEnd); }
+                if s.dragging.as_ref() == Some(w) { s.dragging = None; s.drop_ghost(); s.set_cursor(Cursor::Default); s.events.push(Event::DragEnd); }
                 if s.own.as_ref().is_some_and(|o| o.0 == *w) { s.own = None; }
             }
             _ => {}
@@ -316,7 +320,7 @@ impl Window {
     /// Sends `Event::Timer`, sooner if something already asked for that.
     pub fn wake_after(&mut self, d: Duration) { let t = Instant::now() + d; self.timer = Some(self.timer.map_or(t, |o| o.min(t))); }
     pub fn set_cursor(&mut self, c: Cursor) {
-        if self.cursor == c { return; }
+        if self.cursor == c || self.dragging.is_some() { return; }
         self.cursor = c;
         for s in &self.seats { if let Some(d) = &s.2.shape && s.2.enter != 0 { d.set_shape(s.2.enter, c); } }
     }
@@ -368,35 +372,40 @@ impl Window {
         let Ok(c) = self.globals.bind::<wl_compositor::WlCompositor, _, _>(&self.q, 4..=6, ()) else { return };
         let icon = c.create_surface(&self.q, ());
         let view = self.globals.bind::<WpViewporter, _, _>(&self.q, 1..=1, ()).ok().map(|v| v.get_viewport(&icon, &self.q, ()));
+        // Before the drag takes the pointer away.
+        if let Some(c) = &t.shape { c.set_shape(t.enter, Cursor::Grabbing); }
         d.start_drag(Some(&s), &self.surface, Some(&icon), t.press);
         self.drop_ghost();
-        self.ghost = Some((icon, view, true));
+        self.ghost = Some((icon, view, vec![]));
         self.dragging = Some(s);
+        self.cursor = Cursor::Grabbing;
+        self.dirty = true;
     }
     fn drop_ghost(&mut self) { if let Some((s, v, _)) = self.ghost.take() { if let Some(v) = v { v.destroy(); } s.destroy(); } }
     fn draw_ghost(&mut self, app: &mut impl Program, p: &mut Painter) {
         let k = self.scale as f32 / 120.0;
-        let Some((surface, view, new)) = &mut self.ghost else { return };
-        if !std::mem::take(new) { return; }
+        let Some((surface, view, old)) = &mut self.ghost else { return };
         let frame = std::mem::take(&mut p.quads);
-        let mut size = (0.0, 0.0);
+        let mut r = [0.0; 4];
         for _ in 0..8 {
             p.begin(4096.0, 4096.0);
-            size = app.drag_image(p, k);
+            r = app.drag_image(p, k);
             if !p.ran_out() { break; }
         }
-        let (w, h) = (size.0.ceil() as u32, size.1.ceil() as u32);
-        if w > 0 && h > 0 && let Some((wl, fd)) = shm(&self.globals, &self.q, (w, h)) {
+        let (w, h) = ((r[0] * k).ceil() as u32, (r[1] * k).ceil() as u32);
+        if *old != p.quads && w > 0 && h > 0 && let Some((wl, fd)) = shm(&self.globals, &self.q, (w, h)) {
             paint(&fd, (w, h), p, [0, 0, w as i32, h as i32]);
-            surface.attach(Some(&wl), 0, 0);
+            // The place adds up over commits, so only the first one gives it.
+            let (x, y) = if old.is_empty() { (r[2].round() as i32, r[3].round() as i32) } else { (0, 0) };
+            if surface.version() >= 5 { surface.attach(Some(&wl), 0, 0); surface.offset(x, y); } else { surface.attach(Some(&wl), x, y); }
             surface.damage_buffer(0, 0, w as i32, h as i32);
             if let Some(v) = view { v.set_destination(((w as f32 / k).round() as i32).max(1), ((h as f32 / k).round() as i32).max(1)); }
             surface.commit();
             // The compositor keeps the pixels for as long as it shows them.
             wl.destroy();
+            *old = std::mem::take(&mut p.quads);
         }
         p.quads = frame;
-        self.dirty = true;
     }
     /// How many quick presses the last one made.
     pub fn clicks(&self) -> u32 { self.click.3 }
@@ -579,7 +588,7 @@ pub fn run<A: Program>(id: &str, title: &str, size: (i32, i32), min: (i32, i32),
         if w.timer.is_some_and(|t| t <= now) { w.timer = None; w.events.push(Event::Timer); }
         while let Ok(x) = w.inbox.try_recv() { w.events.push(x); }
         if !w.events.is_empty() { for x in std::mem::take(&mut w.events) { app.event(x, &mut w); } continue; }
-        w.draw_ghost(&mut app, &mut p);
+        if w.dirty { w.draw_ghost(&mut app, &mut p); }
         if w.dirty && w.configured && !w.waiting { w.draw(&mut app, &mut p); }
         let resting = !w.idle && w.coming.is_none() && w.configured;
         let rest = if w.heavy { REST } else { LONG_REST };
