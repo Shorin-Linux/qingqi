@@ -5,3 +5,8 @@ edition.workspace = true
 description = "A small Wayland UI toolkit that leans on the system's font libraries"
 
 [dependencies]
+ash = { version = "=0.38.0", default-features = false, features = ["std"] }
+libc = "0.2"
+wayland-backend = { version = "0.3.17", features = ["client_system"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }

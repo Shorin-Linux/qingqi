@@ -2,4 +2,5 @@
 //! the system's libraries, glyphs live in one small atlas, and nothing off screen is kept.
 
 pub mod font;
+pub mod gpu;
 pub mod paint;
