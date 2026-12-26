@@ -1,0 +1,204 @@
+//! Text: fontconfig picks fonts, HarfBuzz places glyphs and FreeType draws them.
+
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_void};
+use std::ptr::null_mut;
+
+type P = *mut c_void;
+
+#[repr(C)] struct FaceRec { nums: [c_long; 5], names: [P; 2], fixed: c_int, sizes: P, charmaps: c_int, maps: P, generic: [P; 2], bbox: [c_long; 4], upem: u16, ascender: i16, descender: i16, height: i16, rest: [i16; 4], glyph: *mut Slot }
+#[repr(C)] struct Bitmap { rows: c_uint, width: c_uint, pitch: c_int, buffer: *const u8, grays: u16, mode: u8, palette_mode: u8, palette: P }
+#[repr(C)] struct Slot { lib: P, face: P, next: P, index: c_uint, generic: [P; 2], metrics: [c_long; 8], linear: [c_long; 2], advance: [c_long; 2], format: c_uint, bitmap: Bitmap, left: c_int, top: c_int }
+#[repr(C)] #[derive(Clone, Copy)] struct Info { glyph: u32, mask: u32, cluster: u32, vars: [u32; 2] }
+#[repr(C)] #[derive(Clone, Copy)] struct Pos { advance: i32, y_advance: i32, x: i32, y: i32, var: u32 }
+
+#[link(name = "freetype")]
+unsafe extern "C" {
+    fn FT_Init_FreeType(l: *mut P) -> c_int;
+    fn FT_New_Face(l: P, path: *const c_char, index: c_long, f: *mut *mut FaceRec) -> c_int;
+    fn FT_Set_Char_Size(f: *mut FaceRec, w: c_long, h: c_long, x: c_uint, y: c_uint) -> c_int;
+    fn FT_Select_Size(f: *mut FaceRec, i: c_int) -> c_int;
+    fn FT_Load_Glyph(f: *mut FaceRec, glyph: c_uint, flags: i32) -> c_int;
+    fn FT_Get_Char_Index(f: *mut FaceRec, c: std::ffi::c_ulong) -> c_uint;
+}
+#[link(name = "harfbuzz")]
+unsafe extern "C" {
+    fn hb_ft_font_create_referenced(f: *mut FaceRec) -> P;
+    fn hb_ft_font_set_load_flags(f: P, flags: c_int);
+    fn hb_ft_font_changed(f: P);
+    fn hb_buffer_create() -> P;
+    fn hb_buffer_clear_contents(b: P);
+    fn hb_buffer_add_utf8(b: P, s: *const c_char, len: c_int, at: c_uint, n: c_int);
+    fn hb_buffer_guess_segment_properties(b: P);
+    fn hb_shape(f: P, b: P, features: P, n: c_uint);
+    fn hb_buffer_get_glyph_infos(b: P, n: *mut c_uint) -> *const Info;
+    fn hb_buffer_get_glyph_positions(b: P, n: *mut c_uint) -> *const Pos;
+}
+#[link(name = "fontconfig")]
+unsafe extern "C" {
+    fn FcPatternCreate() -> P;
+    fn FcPatternDestroy(p: P);
+    fn FcPatternAddString(p: P, k: *const c_char, s: *const c_char) -> c_int;
+    fn FcPatternAddInteger(p: P, k: *const c_char, i: c_int) -> c_int;
+    fn FcPatternAddCharSet(p: P, k: *const c_char, c: P) -> c_int;
+    fn FcCharSetCreate() -> P;
+    fn FcCharSetAddChar(c: P, u: u32) -> c_int;
+    fn FcCharSetDestroy(c: P);
+    fn FcConfigSubstitute(c: P, p: P, kind: c_int) -> c_int;
+    fn FcDefaultSubstitute(p: P);
+    fn FcFontMatch(c: P, p: P, r: *mut c_int) -> P;
+    fn FcPatternGetString(p: P, k: *const c_char, n: c_int, s: *mut *const c_char) -> c_int;
+    fn FcPatternGetInteger(p: P, k: *const c_char, n: c_int, i: *mut c_int) -> c_int;
+}
+
+const NO_HINTING: i32 = 1 << 1;
+const RENDER: i32 = 1 << 2;
+const COLOR: i32 = 1 << 20;
+
+struct Face { ft: *mut FaceRec, hb: P, file: CString, index: c_int, /** The size set now, in 26.6 pixels. */ size: i32, /** Bitmap fonts are scaled by this. */ scale: f32 }
+
+/// A run's glyph: which face, which glyph, and where from the run's start.
+#[derive(Clone, Copy, Debug)]
+pub struct Glyph { pub face: u16, pub id: u32, pub x: f32, pub y: f32, /** Byte in the text it came from. */ pub at: u32 }
+
+/// A drawn glyph. `color` ones are premultiplied BGRA, the others one byte of coverage per pixel.
+pub struct Drawn { pub w: u32, pub h: u32, pub left: i32, pub top: i32, pub color: bool, pub scale: f32, pub data: Vec<u8> }
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Style { /** 26.6 pixels. */ pub size: i32, pub bold: bool }
+
+pub struct Fonts { lib: P, buffer: P, family: CString, faces: Vec<Face>, main: [Option<u16>; 2], /** Which face has a character the main one lacks. */ other: HashMap<(char, bool), u16> }
+
+impl Fonts {
+    pub fn new(family: &str) -> Self {
+        let mut lib = null_mut();
+        // SAFETY: plain constructors; the results live as long as the program.
+        unsafe { assert_eq!(FT_Init_FreeType(&mut lib), 0); Fonts { lib, buffer: hb_buffer_create(), family: CString::new(family).unwrap_or_default(), faces: vec![], main: [None; 2], other: HashMap::new() } }
+    }
+
+    fn find(&mut self, bold: bool, c: Option<char>) -> Option<u16> {
+        // SAFETY: every pattern made here is destroyed here, and the strings are copied out first.
+        let (file, index) = unsafe {
+            let p = FcPatternCreate();
+            FcPatternAddString(p, c"family".as_ptr(), self.family.as_ptr());
+            FcPatternAddInteger(p, c"weight".as_ptr(), if bold { 200 } else { 80 });
+            if let Some(c) = c { let s = FcCharSetCreate(); FcCharSetAddChar(s, c as u32); FcPatternAddCharSet(p, c"charset".as_ptr(), s); FcCharSetDestroy(s); }
+            FcConfigSubstitute(null_mut(), p, 0);
+            FcDefaultSubstitute(p);
+            let (mut r, mut f, mut i) = (0, std::ptr::null(), 0);
+            let m = FcFontMatch(null_mut(), p, &mut r);
+            FcPatternDestroy(p);
+            if m.is_null() { return None; }
+            FcPatternGetInteger(m, c"index".as_ptr(), 0, &mut i);
+            let got = FcPatternGetString(m, c"file".as_ptr(), 0, &mut f) == 0;
+            let file = got.then(|| CStr::from_ptr(f).to_owned());
+            FcPatternDestroy(m);
+            (file?, i)
+        };
+        if let Some(i) = self.faces.iter().position(|f| f.file == file && f.index == index) { return Some(i as u16); }
+        let mut ft = null_mut();
+        // SAFETY: `file` is a valid C string; the face is only used when opening it worked.
+        let hb = unsafe {
+            if FT_New_Face(self.lib, file.as_ptr(), index.into(), &mut ft) != 0 { return None; }
+            let hb = hb_ft_font_create_referenced(ft);
+            hb_ft_font_set_load_flags(hb, NO_HINTING | COLOR);
+            hb
+        };
+        self.faces.push(Face { ft, hb, file, index, size: 0, scale: 1.0 });
+        Some(self.faces.len() as u16 - 1)
+    }
+
+    fn main(&mut self, bold: bool) -> Option<u16> {
+        if self.main[bold as usize].is_none() { self.main[bold as usize] = self.find(bold, None); }
+        self.main[bold as usize]
+    }
+
+    fn has(&self, f: u16, c: char) -> bool { unsafe { FT_Get_Char_Index(self.faces[f as usize].ft, c as _) != 0 } }
+
+    fn face_of(&mut self, c: char, bold: bool, last: u16) -> u16 {
+        let Some(main) = self.main(bold) else { return 0 };
+        // Marks, joiners and spaces stay with what they follow.
+        if c == ' ' || c == '\u{200d}' || ('\u{fe00}'..='\u{fe0f}').contains(&c) { return last; }
+        if self.has(main, c) { return main; }
+        if self.has(last, c) { return last; }
+        if let Some(f) = self.other.get(&(c, bold)) { return *f; }
+        let f = self.find(bold, Some(c)).unwrap_or(main);
+        if self.other.len() < 4096 { self.other.insert((c, bold), f); }
+        f
+    }
+
+    fn size(&mut self, f: u16, size: i32) {
+        let f = &mut self.faces[f as usize];
+        if f.size == size { return; }
+        f.size = size;
+        // SAFETY: the face is open. A bitmap font takes its only size and is scaled when drawn.
+        unsafe {
+            f.scale = 1.0;
+            if FT_Set_Char_Size(f.ft, 0, size.into(), 72, 72) != 0 && (*f.ft).fixed > 0 && FT_Select_Size(f.ft, 0) == 0 {
+                let ppem = *((*f.ft).sizes as *const c_long).add(3);
+                f.scale = size as f32 / ppem.max(1) as f32;
+            }
+            hb_ft_font_changed(f.hb);
+        }
+    }
+
+    /// Distance from the top of a line to its baseline, and the line's height, in pixels.
+    pub fn line(&mut self, s: Style) -> (f32, f32) {
+        let Some(f) = self.main(s.bold) else { return (0.0, 0.0) };
+        let r = unsafe { &*self.faces[f as usize].ft };
+        let k = s.size as f32 / 64.0 / r.upem.max(1) as f32;
+        (r.ascender as f32 * k, (r.ascender as f32 - r.descender as f32) * k)
+    }
+
+    /// Places one line's glyphs. Returns its width.
+    pub fn shape(&mut self, text: &str, s: Style, out: &mut Vec<Glyph>) -> f32 {
+        let Some(mut last) = self.main(s.bold) else { return 0.0 };
+        let (mut x, mut from) = (0.0, 0);
+        let mut chars = text.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            let f = self.face_of(c, s.bold, last);
+            if f != last { x = self.run(text, from, i, last, s, x, out); (from, last) = (i, f); }
+            if chars.peek().is_none() { x = self.run(text, from, text.len(), last, s, x, out); }
+        }
+        x
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(&mut self, text: &str, from: usize, to: usize, face: u16, s: Style, mut x: f32, out: &mut Vec<Glyph>) -> f32 {
+        if from == to { return x; }
+        self.size(face, s.size);
+        let f = &self.faces[face as usize];
+        // SAFETY: the buffer's arrays are read before it is used again.
+        unsafe {
+            hb_buffer_clear_contents(self.buffer);
+            hb_buffer_add_utf8(self.buffer, text.as_ptr().cast(), text.len() as c_int, from as c_uint, (to - from) as c_int);
+            hb_buffer_guess_segment_properties(self.buffer);
+            hb_shape(f.hb, self.buffer, null_mut(), 0);
+            let mut n = 0;
+            let (i, p) = (hb_buffer_get_glyph_infos(self.buffer, &mut n), hb_buffer_get_glyph_positions(self.buffer, &mut n));
+            if n == 0 { return x; }
+            let k = f.scale / 64.0;
+            for (i, p) in std::slice::from_raw_parts(i, n as usize).iter().zip(std::slice::from_raw_parts(p, n as usize)) {
+                out.push(Glyph { face, id: i.glyph, x: x + p.x as f32 * k, y: -p.y as f32 * k, at: i.cluster });
+                x += p.advance as f32 * k;
+            }
+        }
+        x
+    }
+
+    pub fn draw(&mut self, face: u16, id: u32, size: i32) -> Option<Drawn> {
+        self.size(face, size);
+        let f = &self.faces[face as usize];
+        // SAFETY: the slot's bitmap stays valid until the next load, and is copied out here.
+        unsafe {
+            if FT_Load_Glyph(f.ft, id, RENDER | NO_HINTING | COLOR) != 0 { return None; }
+            let g = &*(*f.ft).glyph;
+            let (b, color) = (&g.bitmap, g.bitmap.mode == 7);
+            let row = b.width as usize * if color { 4 } else { 1 };
+            let mut data = Vec::with_capacity(row * b.rows as usize);
+            if !b.buffer.is_null() && (color || b.mode == 2) { for y in 0..b.rows as isize { data.extend_from_slice(std::slice::from_raw_parts(b.buffer.offset(y * b.pitch as isize), row)); } }
+            if data.is_empty() { return None; }
+            Some(Drawn { w: b.width, h: b.rows, left: g.left, top: g.top, color, scale: f.scale, data })
+        }
+    }
+}

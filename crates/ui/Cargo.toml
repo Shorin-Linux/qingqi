@@ -1,0 +1,7 @@
+[package]
+name = "bowu-ui"
+version.workspace = true
+edition.workspace = true
+description = "A small Wayland UI toolkit that leans on the system's font libraries"
+
+[dependencies]

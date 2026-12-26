@@ -1,0 +1,193 @@
+//! What a frame is made of, and drawing it without a GPU. The shader does the same sums.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::font::{Drawn, Fonts, Glyph, Style};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(u32)]
+pub enum Kind { /** A rounded rectangle, or its outline when `line` isn't 0. */ Rect, /** Soft edge `line` wide. */ Shadow, /** Coverage from the mask atlas. */ Mask, /** Colours from the picture atlas. */ Picture }
+
+/// One rectangle on screen, in pixels. Laid out as the vertex shader reads it.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Quad { pub rect: [f32; 4], /** x0, y0, x1, y1. */ pub clip: [f32; 4], /** Place in the atlas. */ pub uv: [f32; 4], /** RGBA, not premultiplied. */ pub color: [u8; 4], pub radius: f32, pub line: f32, pub kind: Kind }
+
+/// Rows of packed pictures. Starts over when full, since what's on screen is quickly drawn again.
+pub struct Atlas { pub size: u32, pub bytes: usize, pub data: Vec<u8>, shelves: Vec<(u32, u32, u32)>, /** Rows changed since they were last uploaded. */ pub dirty: (u32, u32) }
+
+impl Atlas {
+    pub fn new(size: u32, bytes: usize) -> Self { Atlas { size, bytes, data: vec![0; (size * size) as usize * bytes], shelves: vec![], dirty: (0, size) } }
+    pub fn clear(&mut self) { self.shelves.clear(); }
+    pub fn add(&mut self, w: u32, h: u32, src: &[u8]) -> Option<[f32; 4]> {
+        if w + 1 > self.size { return None; }
+        let i = self.shelves.iter().position(|s| s.1 > h && s.1 <= h + h / 4 + 4 && s.2 + w < self.size).or_else(|| {
+            let y = self.shelves.last().map_or(0, |s| s.0 + s.1);
+            (y + h < self.size).then(|| { self.shelves.push((y, h + 1, 0)); self.shelves.len() - 1 })
+        })?;
+        let (y, _, x) = self.shelves[i];
+        self.shelves[i].2 += w + 1;
+        let (row, all) = (w as usize * self.bytes, self.size as usize * self.bytes);
+        for r in 0..h as usize { let at = (y as usize + r) * all + x as usize * self.bytes; self.data[at..at + row].copy_from_slice(&src[r * row..][..row]); }
+        self.dirty = (self.dirty.0.min(y), self.dirty.1.max(y + h));
+        Some([x as f32, y as f32, w as f32, h as f32])
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Spot { uv: [f32; 4], left: f32, top: f32, scale: f32, color: bool }
+
+/// A shaped line of text, shared while it stays on screen.
+pub struct Line { pub glyphs: Vec<Glyph>, pub width: f32 }
+
+pub struct Painter {
+    pub quads: Vec<Quad>,
+    pub fonts: Fonts,
+    pub masks: Atlas,
+    pub pictures: Atlas,
+    pub clip: [f32; 4],
+    spots: HashMap<(u16, u32, i32, u8), Option<Spot>>,
+    lines: HashMap<(Box<str>, Style), (Rc<Line>, bool)>,
+    full: bool,
+}
+
+impl Painter {
+    pub fn new(family: &str) -> Self { Painter { quads: vec![], fonts: Fonts::new(family), masks: Atlas::new(512, 1), pictures: Atlas::new(512, 4), clip: [0.0; 4], spots: HashMap::new(), lines: HashMap::new(), full: false } }
+
+    /// Starts a frame, forgetting text the last one didn't show.
+    pub fn begin(&mut self, w: f32, h: f32) {
+        self.quads.clear();
+        self.clip = [0.0, 0.0, w, h];
+        self.lines.retain(|_, l| std::mem::take(&mut l.1));
+        if std::mem::take(&mut self.full) { self.masks.clear(); self.pictures.clear(); self.spots.clear(); }
+    }
+    /// Whether the atlas ran out, and the frame has to be made again.
+    pub fn ran_out(&self) -> bool { self.full }
+
+    pub fn push(&mut self, mut q: Quad) {
+        let (r, c) = (q.rect, self.clip);
+        if q.color[3] == 0 || r[2] <= 0.0 || r[3] <= 0.0 || r[0] >= c[2] || r[1] >= c[3] || r[0] + r[2] <= c[0] || r[1] + r[3] <= c[1] { return; }
+        q.clip = c;
+        self.quads.push(q);
+    }
+    pub fn rect(&mut self, rect: [f32; 4], radius: f32, color: [u8; 4]) { self.push(Quad { rect, clip: [0.0; 4], uv: [0.0; 4], color, radius, line: 0.0, kind: Kind::Rect }); }
+    pub fn outline(&mut self, rect: [f32; 4], radius: f32, line: f32, color: [u8; 4]) { self.push(Quad { rect, clip: [0.0; 4], uv: [0.0; 4], color, radius, line, kind: Kind::Rect }); }
+    pub fn shadow(&mut self, r: [f32; 4], radius: f32, blur: f32, color: [u8; 4]) { self.push(Quad { rect: [r[0] - blur, r[1] - blur, r[2] + blur * 2.0, r[3] + blur * 2.0], clip: [0.0; 4], uv: [0.0; 4], color, radius, line: blur, kind: Kind::Shadow }); }
+
+    pub fn line(&mut self, text: &str, s: Style) -> Rc<Line> {
+        // Borrowing the key would need a second lookup type; names are short.
+        let l = self.lines.entry((text.into(), s)).or_insert_with(|| { let mut glyphs = vec![]; let width = self.fonts.shape(text, s, &mut glyphs); glyphs.shrink_to_fit(); (Rc::new(Line { glyphs, width }), true) });
+        l.1 = true;
+        l.0.clone()
+    }
+
+    /// Draws a line with its baseline at `y`.
+    pub fn text(&mut self, l: &Line, s: Style, x: f32, y: f32, color: [u8; 4]) {
+        let y = y.round();
+        for g in &l.glyphs {
+            let gx = x + g.x;
+            if gx > self.clip[2] { break; }
+            // Four places within a pixel keep the spacing even.
+            let part = ((gx - gx.floor()) * 4.0) as u8;
+            let Some(p) = self.spot(g, s.size, part) else { continue };
+            let k = p.scale;
+            self.push(Quad { rect: [gx.floor() + p.left * k, y + g.y.round() - p.top * k, p.uv[2] * k, p.uv[3] * k], clip: [0.0; 4], uv: p.uv, color: if p.color { [255, 255, 255, color[3]] } else { color }, radius: 0.0, line: 0.0, kind: if p.color { Kind::Picture } else { Kind::Mask } });
+        }
+    }
+
+    fn spot(&mut self, g: &Glyph, size: i32, part: u8) -> Option<Spot> {
+        if let Some(s) = self.spots.get(&(g.face, g.id, size, part)) { return *s; }
+        let d = self.fonts.draw(g.face, g.id, size);
+        let s = match d {
+            None => None,
+            Some(d) => {
+                let d = if part > 0 && !d.color { shift(d, part) } else { d };
+                let to = if d.color { &mut self.pictures } else { &mut self.masks };
+                let Some(uv) = to.add(d.w, d.h, &d.data) else { self.full = true; return None };
+                Some(Spot { uv, left: d.left as f32, top: d.top as f32, scale: d.scale, color: d.color })
+            }
+        };
+        self.spots.insert((g.face, g.id, size, part), s);
+        s
+    }
+
+    /// Draws the frame into premultiplied BGRA pixels, within `area` (x0, y0, x1, y1).
+    pub fn draw(&self, out: &mut [u32], width: usize, area: [i32; 4]) { for q in &self.quads { draw(self, q, out, width, area); } }
+}
+
+/// Moves coverage right by quarters of a pixel.
+fn shift(d: Drawn, part: u8) -> Drawn {
+    let (w, k) = (d.w as usize, part as u32 * 64);
+    let mut data = Vec::with_capacity((w + 1) * d.h as usize);
+    for r in d.data.chunks(w) { let mut last = 0u32; for &v in r.iter().chain([&0]) { data.push(((v as u32 * (256 - k) + last * k) >> 8) as u8); last = v as u32; } }
+    Drawn { w: d.w + 1, data, ..d }
+}
+
+fn over(dst: &mut u32, c: [u32; 4], a: u32) {
+    // `c` is premultiplied, 0 to 255; `a` scales it, 0 to 256.
+    let inv = 256 - ((c[3] * a) >> 8) - (((c[3] * a) >> 8) >> 7);
+    let ch = |s: u32| ((c[s as usize] * a) >> 8) + (((*dst >> (s * 8)) & 255) * inv >> 8);
+    *dst = ch(0).min(255) | ch(1).min(255) << 8 | ch(2).min(255) << 16 | ch(3).min(255) << 24;
+}
+
+/// Distance to the edge of a rounded rectangle, less than 0 inside.
+fn edge(px: f32, py: f32, r: [f32; 4], radius: f32) -> f32 {
+    let (hx, hy) = (r[2] / 2.0, r[3] / 2.0);
+    let (x, y) = ((px - r[0] - hx).abs() - hx + radius, (py - r[1] - hy).abs() - hy + radius);
+    x.max(0.0).hypot(y.max(0.0)) + x.max(y).min(0.0) - radius
+}
+
+fn draw(p: &Painter, q: &Quad, out: &mut [u32], width: usize, area: [i32; 4]) {
+    let (r, c) = (q.rect, q.clip);
+    let x0 = (r[0].max(c[0]).floor() as i32).max(area[0]);
+    let y0 = (r[1].max(c[1]).floor() as i32).max(area[1]);
+    let x1 = ((r[0] + r[2]).min(c[2]).ceil() as i32).min(area[2]);
+    let y1 = ((r[1] + r[3]).min(c[3]).ceil() as i32).min(area[3]);
+    if x0 >= x1 { return; }
+    let a = q.color[3] as u32;
+    let pre = |v: u8| v as u32 * a / 255;
+    let col = [pre(q.color[2]), pre(q.color[1]), pre(q.color[0]), a];
+    let radius = q.radius.min(r[2] / 2.0).min(r[3] / 2.0);
+    for y in y0..y1 {
+        let row = &mut out[y as usize * width..][..width];
+        let py = y as f32 + 0.5;
+        match q.kind {
+            Kind::Rect => {
+                // Only the ends of a row need the exact sum.
+                let near = radius.max(q.line) + 1.0;
+                let plain = py - r[1] > near && r[1] + r[3] - py > near;
+                let (ia, ib) = if plain || (radius == 0.0 && q.line == 0.0 && r[1].fract() == 0.0 && r[3].fract() == 0.0) { ((r[0] + if plain { 1.0 + q.line } else { 0.0 }).ceil() as i32, (r[0] + r[2] - if plain { 1.0 + q.line } else { 0.0 }).floor() as i32) } else { ((r[0] + near).ceil() as i32, if q.line == 0.0 && py - r[1] > 1.0 && r[1] + r[3] - py > 1.0 { (r[0] + r[2] - near).floor() as i32 } else { i32::MIN }) };
+                let mut x = x0;
+                while x < x1 {
+                    if x >= ia && x < ib {
+                        let end = ib.min(x1);
+                        if q.line == 0.0 { if a == 255 { row[x as usize..end as usize].fill(col[0] | col[1] << 8 | col[2] << 16 | 255 << 24); } else { for d in &mut row[x as usize..end as usize] { over(d, col, 256); } } }
+                        x = end;
+                        continue;
+                    }
+                    let d = edge(x as f32 + 0.5, py, r, radius);
+                    let mut k = (0.5 - d).clamp(0.0, 1.0);
+                    if q.line > 0.0 { k = k.min((d + q.line + 0.5).clamp(0.0, 1.0)); }
+                    if k > 0.0 { over(&mut row[x as usize], col, (k * 256.0) as u32); }
+                    x += 1;
+                }
+            }
+            Kind::Shadow => {
+                let i = [r[0] + q.line, r[1] + q.line, r[2] - q.line * 2.0, r[3] - q.line * 2.0];
+                for x in x0..x1 { let k = (0.5 - edge(x as f32 + 0.5, py, i, q.radius) / q.line * 0.5).clamp(0.0, 1.0); if k > 0.0 { over(&mut row[x as usize], col, (k * k * (3.0 - 2.0 * k) * 256.0) as u32); } }
+            }
+            Kind::Mask | Kind::Picture => {
+                let (sx, sy) = (q.uv[2] / r[2], q.uv[3] / r[3]);
+                let v = (q.uv[1] + ((py - r[1]) * sy).clamp(0.0, q.uv[3] - 1.0)) as usize;
+                let t = if q.kind == Kind::Mask { &p.masks } else { &p.pictures };
+                for x in x0..x1 {
+                    let u = (q.uv[0] + ((x as f32 + 0.5 - r[0]) * sx).clamp(0.0, q.uv[2] - 1.0)) as usize;
+                    let at = (v * t.size as usize + u) * t.bytes;
+                    if q.kind == Kind::Mask { let m = t.data[at] as u32; if m > 0 { over(&mut row[x as usize], col, m + (m >> 7)); } }
+                    else { let s = &t.data[at..at + 4]; if s[3] > 0 { over(&mut row[x as usize], [s[0] as u32, s[1] as u32, s[2] as u32, s[3] as u32], a + (a >> 7)); } }
+                }
+            }
+        }
+    }
+}
