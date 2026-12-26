@@ -10,7 +10,7 @@ use crate::font::{Drawn, Fonts, Glyph, Style};
 pub enum Kind { /** A rounded rectangle, or its outline when `line` isn't 0. */ Rect, /** Soft edge `line` wide. */ Shadow, /** Coverage from the mask atlas. */ Mask, /** Colours from the picture atlas. */ Picture }
 
 /// One rectangle on screen, in pixels. Laid out as the vertex shader reads it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct Quad { pub rect: [f32; 4], /** x0, y0, x1, y1. */ pub clip: [f32; 4], /** Place in the atlas. */ pub uv: [f32; 4], /** RGBA, not premultiplied. */ pub color: [u8; 4], pub radius: f32, pub line: f32, pub kind: Kind }
 
@@ -47,6 +47,8 @@ pub struct Line { pub glyphs: Vec<Glyph>, pub width: f32 }
 /// A decoded picture, premultiplied BGRA, or one byte of coverage per pixel when it takes the text's colour.
 pub struct Pixels { pub id: u32, pub w: u32, pub h: u32, pub mask: bool, pub data: Vec<u8> }
 
+pub(crate) struct Fit { pub text: Box<str>, pub lines: Rc<[Rc<Line>]>, pub used: bool }
+
 pub struct Painter {
     pub quads: Vec<Quad>,
     pub fonts: Fonts,
@@ -55,13 +57,17 @@ pub struct Painter {
     pub clip: [f32; 4],
     spots: HashMap<(u16, u32, i32, u8), Option<Spot>>,
     lines: HashMap<(Box<str>, Style), (Rc<Line>, bool)>,
+    /// Text already cut to its room, by a hash of what it depends on.
+    pub(crate) fits: HashMap<u64, Fit>,
     shown: HashMap<u32, Option<[f32; 4]>>,
+    /// Changes when a place in an atlas may mean something else than before.
+    pub epoch: u32,
     /// How often the atlas ran out in a row, and which one it was.
     full: Option<bool>, tight: [u8; 2],
 }
 
 impl Painter {
-    pub fn new(family: &str) -> Self { Painter { quads: vec![], fonts: Fonts::new(family), masks: Atlas::new(512, 1), pictures: Atlas::new(512, 4), clip: [0.0; 4], spots: HashMap::new(), lines: HashMap::new(), shown: HashMap::new(), full: None, tight: [0; 2] } }
+    pub fn new(family: &str) -> Self { Painter { quads: vec![], fonts: Fonts::new(family), masks: Atlas::new(512, 1), pictures: Atlas::new(512, 4), clip: [0.0; 4], spots: HashMap::new(), lines: HashMap::new(), fits: HashMap::new(), epoch: 0, shown: HashMap::new(), full: None, tight: [0; 2] } }
 
     /// Starts a frame, forgetting text the last one didn't show.
     pub fn begin(&mut self, w: f32, h: f32) {
@@ -69,11 +75,13 @@ impl Painter {
         self.clip = [0.0, 0.0, w, h];
         for a in [&mut self.masks, &mut self.pictures] { if a.size == 0 { a.resize(512); } }
         self.lines.retain(|_, l| std::mem::take(&mut l.1));
-match self.full.take() {
+        self.fits.retain(|_, f| std::mem::take(&mut f.used));
+        match self.full.take() {
             None => self.tight = [0; 2],
             Some(pictures) => {
                 let (a, n) = if pictures { (&mut self.pictures, &mut self.tight[1]) } else { (&mut self.masks, &mut self.tight[0]) };
                 *n += 1;
+                self.epoch += 1;
                 // Emptying wasn't enough: this frame needs more room than there is.
                 if *n > 1 && a.size < 4096 { let s = a.size * 2; a.resize(s); } else { a.clear(); }
                 self.spots.retain(|_, s| s.is_some_and(|s| s.color != pictures));
@@ -85,14 +93,16 @@ match self.full.take() {
     pub fn ran_out(&self) -> bool { self.full.is_some() }
 
     /// Drops what the old fonts made.
-    pub fn forget(&mut self) { self.lines.clear(); self.spots.clear(); }
+    pub fn forget(&mut self) { self.epoch += 1; self.fits.clear(); self.lines.clear(); self.spots.clear(); }
 
     /// Lets go of everything that can be drawn again.
     pub fn shrink(&mut self) {
+        self.epoch += 1;
         self.masks.resize(0);
         self.pictures.resize(0);
         (self.spots, self.shown, self.quads) = (HashMap::new(), HashMap::new(), vec![]);
         self.lines.shrink_to_fit();
+        self.fits.shrink_to_fit();
     }
 
     /// Draws a picture at its own size, centred in `r`.

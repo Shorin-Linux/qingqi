@@ -1,14 +1,16 @@
 //! Boxes, rows and columns: described anew for every frame, laid out in points, painted in pixels.
 
-use crate::font::Style;
-use crate::edit::TextEdit;
-use crate::paint::{Painter, Pixels};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
+
+use crate::edit::TextEdit;
+use crate::font::Style;
+use crate::paint::{Fit, Line, Painter, Pixels};
 
 pub type Rect = [f32; 4];
 pub type Color = [u8; 4];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Cut { /** Runs past its box. */ No, End, Middle, /** Up to this many lines. */ Wrap(usize) }
 pub struct Text { pub text: String, pub size: f32, pub bold: bool, pub color: Color, pub cut: Cut, pub center: bool, /** Points per line, or 0 for the font's own. */ pub line: f32 }
 
@@ -103,8 +105,8 @@ impl<S> El<S> {
             (inner, p.fonts.line(Style { size: (f.size * k * 64.0) as i32, bold: false }).1 / k)
         } else if let Some(t) = &self.text {
             let st = style(t, k);
-            let lines = fit(p, &t.text, st, inner * k, t.cut);
-            let wide = lines.iter().map(|l| p.line(l, st).width).fold(0.0, f32::max) / k;
+            let lines = fitted(p, &t.text, st, inner * k, t.cut);
+            let wide = lines.iter().map(|l| l.width).fold(0.0, f32::max) / k;
             (wide.min(inner), lines.len() as f32 * if t.line > 0.0 { t.line } else { p.fonts.line(st).1 / k })
         } else {
             let n = self.flow().count();
@@ -195,9 +197,8 @@ impl<S> El<S> {
             let st = style(t, k);
             let (mut up, mut high) = p.fonts.line(st);
             if t.line > 0.0 { up += (t.line * k - high) / 2.0; high = t.line * k; }
-            for (i, s) in fit(p, &t.text, st, r[2] - (self.pad[0] + self.pad[2]) * k, t.cut).iter().enumerate() {
-                let l = p.line(s, st);
-                p.text(&l, st, r[0] + self.pad[0] * k + if t.center { ((r[2] - l.width) / 2.0).max(0.0) } else { 0.0 }, r[1] + self.pad[1] * k + up + high * i as f32, t.color);
+            for (i, l) in fitted(p, &t.text, st, r[2] - (self.pad[0] + self.pad[2]) * k, t.cut).iter().enumerate() {
+                p.text(l, st, r[0] + self.pad[0] * k + if t.center { ((r[2] - l.width) / 2.0).max(0.0) } else { 0.0 }, r[1] + self.pad[1] * k + up + high * i as f32, t.color);
             }
         }
         if let Some((i, tint)) = &self.pic { p.picture(i, r, *tint); }
@@ -222,6 +223,18 @@ impl<S> El<S> {
 
 fn place(stops: &[(usize, f32)], b: usize) -> f32 { stops.iter().filter(|s| s.0 >= b).map(|s| s.1).fold(f32::MAX, f32::min).min(stops.last().map_or(0.0, |s| s.1)) }
 fn style(t: &Text, k: f32) -> Style { Style { size: (t.size * k * 64.0) as i32, bold: t.bold } }
+
+/// `fit`, shaped, and kept for as long as every frame asks for it.
+fn fitted(p: &mut Painter, s: &str, st: Style, room: f32, cut: Cut) -> Rc<[Rc<Line>]> {
+    let mut h = DefaultHasher::new();
+    (s, st, room.to_bits(), cut).hash(&mut h);
+    let h = h.finish();
+    if let Some(f) = p.fits.get_mut(&h) && *f.text == *s { f.used = true; return f.lines.clone(); }
+    let v = fit(p, s, st, room, cut);
+    let lines: Rc<[Rc<Line>]> = v.iter().map(|l| p.line(l, st)).collect();
+    p.fits.insert(h, Fit { text: s.into(), lines: lines.clone(), used: true });
+    lines
+}
 
 /// Splits or shortens text to fit `room` pixels.
 pub fn fit(p: &mut Painter, s: &str, st: Style, room: f32, cut: Cut) -> Vec<String> {

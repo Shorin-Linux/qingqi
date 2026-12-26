@@ -20,7 +20,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 use crate::gpu::Gpu;
 use crate::keys::{Key, Keymap, Mods};
-use crate::paint::Painter;
+use crate::paint::{Painter, Quad};
 
 pub use wp_cursor_shape_device_v1::Shape as Cursor;
 pub type Formats = Vec<(String, Vec<u8>)>;
@@ -49,6 +49,8 @@ pub trait Program {
     fn event(&mut self, e: Event, w: &mut Window);
     /// Describes the frame, in pixels. `scale` is pixels per point.
     fn draw(&mut self, p: &mut Painter, w: &mut Window, size: (f32, f32), scale: f32);
+    /// Paints what follows the pointer during a drag, and says how big that is in pixels.
+    fn drag_image(&mut self, _: &mut Painter, _: f32) -> (f32, f32) { (0.0, 0.0) }
     /// Nothing has happened for a while, and the graphics driver is gone.
     fn idle(&mut self) {}
 }
@@ -72,24 +74,31 @@ struct Seat {
     selection: Option<wl_data_offer::WlDataOffer>, drag: Option<(wl_data_offer::WlDataOffer, u32)>,
 }
 
-struct Buffer { wl: wl_buffer::WlBuffer, fd: OwnedFd, size: (u32, u32), busy: bool }
+/// `old` is the part that doesn't show the newest frame yet: x0, y0, x1, y1.
+struct Buffer { wl: wl_buffer::WlBuffer, fd: OwnedFd, size: (u32, u32), busy: bool, old: [i32; 4] }
 
 pub struct Window {
     conn: Connection, q: QueueHandle<Window>, globals: GlobalList,
     surface: wl_surface::WlSurface, view: Option<WpViewport>, top: xdg_toplevel::XdgToplevel,
     seats: Vec<(u32, wl_seat::WlSeat, Seat)>, active: usize,
-    size: (i32, i32), scale: u32, configured: bool, dirty: bool, waiting: bool, closed: bool,
+    size: (i32, i32), scale: u32, configured: bool, /** The compositor waits for a commit. */ acked: bool, dirty: bool, waiting: bool, closed: bool,
     buffers: Vec<Buffer>,
-    gpu: Option<Gpu>, coming: Option<mpsc::Receiver<Result<Gpu, String>>>, no_gpu: bool, /** Recent frames, to tell movement from a single change. */ streak: u32, last: Instant, idle: bool,
+    gpu: Option<Gpu>, coming: Option<mpsc::Receiver<Result<Gpu, String>>>, no_gpu: bool, /** Recent frames, to tell movement from a single change. */ streak: u32, last: Instant, idle: bool, /** What's on screen: its parts, the atlas they refer to and the size. */ shown: (Vec<Quad>, u32, (u32, u32)), /** The driver was in use, or this is the start, so there's much to give back. */ heavy: bool, began: Option<Instant>,
     events: Vec<Event>, waker: Waker, timer: Option<Instant>, sent: mpsc::Sender<Event>, inbox: mpsc::Receiver<Event>, next: u64,
     click: (Instant, (f32, f32), Button, u32), cursor: Cursor,
     /// What we put on the clipboard, and what we're dragging.
     own: Option<(wl_data_source::WlDataSource, Arc<Formats>)>, dragging: Option<wl_data_source::WlDataSource>,
     ime: Option<[f32; 4]>, drop_move: bool,
+    /// The picture beside the pointer during a drag, and whether it's still to be drawn.
+    ghost: Option<(wl_surface::WlSurface, Option<WpViewport>, bool)>,
 }
 
-const FRESH: Duration = Duration::from_millis(120);
+/// Frames this close together are movement. Folder changes and progress come slower, and don't need the GPU.
+const FRESH: Duration = Duration::from_millis(50);
 const REST: Duration = Duration::from_secs(2);
+/// Without the driver there's little to give back, and dropping it only to make it again costs more.
+const LONG_REST: Duration = Duration::from_secs(10);
+const HIDDEN: Duration = Duration::from_millis(500);
 
 macro_rules! quiet { ($($t:ty),* $(,)?) => { $(impl Dispatch<$t, ()> for Window { fn event(_: &mut Self, _: &$t, _: <$t as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} })* } }
 quiet!(wl_compositor::WlCompositor, wl_surface::WlSurface, wl_shm::WlShm, wl_shm_pool::WlShmPool, WpViewporter, WpViewport, WpFractionalScaleManagerV1, wl_data_device_manager::WlDataDeviceManager, WpCursorShapeManagerV1, WpCursorShapeDeviceV1, ZwpTextInputManagerV3, ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
@@ -104,13 +113,13 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Window {
     }
 }
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Window { fn event(_: &mut Self, b: &xdg_wm_base::XdgWmBase, e: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let xdg_wm_base::Event::Ping { serial } = e { b.pong(serial); } } }
-impl Dispatch<xdg_surface::XdgSurface, ()> for Window { fn event(s: &mut Self, x: &xdg_surface::XdgSurface, e: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let xdg_surface::Event::Configure { serial } = e { x.ack_configure(serial); s.configured = true; s.dirty = true; } } }
+impl Dispatch<xdg_surface::XdgSurface, ()> for Window { fn event(s: &mut Self, x: &xdg_surface::XdgSurface, e: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let xdg_surface::Event::Configure { serial } = e { x.ack_configure(serial); (s.configured, s.acked) = (true, true); s.dirty = true; } } }
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
     fn event(s: &mut Self, _: &xdg_toplevel::XdgToplevel, e: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match e { xdg_toplevel::Event::Close => s.events.push(Event::Close), xdg_toplevel::Event::Configure { width, height, .. } if width > 0 && height > 0 => s.size = (width, height), _ => {} }
     }
 }
-impl Dispatch<wl_callback::WlCallback, ()> for Window { fn event(s: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { s.waiting = false; } }
+impl Dispatch<wl_callback::WlCallback, ()> for Window { fn event(s: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if s.is_hidden() { s.events.push(Event::Wake); } s.waiting = false; } }
 impl Dispatch<wl_buffer::WlBuffer, ()> for Window { fn event(s: &mut Self, b: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let Some(x) = s.buffers.iter_mut().find(|x| x.wl == *b) { x.busy = false; } } }
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Window { fn event(s: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let wp_fractional_scale_v1::Event::PreferredScale { scale } = e { s.scale = scale; s.dirty = true; } } }
 
@@ -257,7 +266,7 @@ impl Dispatch<wl_data_source::WlDataSource, Arc<Formats>> for Window {
             E::Send { mime_type, fd } => { let f = f.clone(); std::thread::spawn(move || if let Some((_, d)) = f.iter().find(|x| x.0 == mime_type) { std::fs::File::from(fd).write_all(d).ok(); }); }
             E::Cancelled | E::DndFinished => {
                 w.destroy();
-                if s.dragging.as_ref() == Some(w) { s.dragging = None; s.events.push(Event::DragEnd); }
+                if s.dragging.as_ref() == Some(w) { s.dragging = None; s.drop_ghost(); s.events.push(Event::DragEnd); }
                 if s.own.as_ref().is_some_and(|o| o.0 == *w) { s.own = None; }
             }
             _ => {}
@@ -297,6 +306,8 @@ impl Window {
         self.seats.push((name, w, Seat { device, input, rate: (25, 600), ..Default::default() }));
     }
 
+    /// Nobody has seen the last frame for a while: another workspace, or covered.
+    pub fn is_hidden(&self) -> bool { self.waiting && self.began.is_some_and(|t| t.elapsed() > HIDDEN) }
     pub fn redraw(&mut self) { self.dirty = true; }
     pub fn close(&mut self) { self.closed = true; }
     pub fn waker(&self) -> Waker { self.waker.clone() }
@@ -353,8 +364,39 @@ impl Window {
         let Some((s, _)) = self.source(f) else { return };
         let Some((_, _, t)) = self.seats.get(self.active) else { return };
         if s.version() >= 3 { s.set_actions(DndAction::Copy | DndAction::Move); }
-        if let Some(d) = &t.device { d.start_drag(Some(&s), &self.surface, None, t.press); }
+        let Some(d) = &t.device else { return };
+        let Ok(c) = self.globals.bind::<wl_compositor::WlCompositor, _, _>(&self.q, 4..=6, ()) else { return };
+        let icon = c.create_surface(&self.q, ());
+        let view = self.globals.bind::<WpViewporter, _, _>(&self.q, 1..=1, ()).ok().map(|v| v.get_viewport(&icon, &self.q, ()));
+        d.start_drag(Some(&s), &self.surface, Some(&icon), t.press);
+        self.drop_ghost();
+        self.ghost = Some((icon, view, true));
         self.dragging = Some(s);
+    }
+    fn drop_ghost(&mut self) { if let Some((s, v, _)) = self.ghost.take() { if let Some(v) = v { v.destroy(); } s.destroy(); } }
+    fn draw_ghost(&mut self, app: &mut impl Program, p: &mut Painter) {
+        let k = self.scale as f32 / 120.0;
+        let Some((surface, view, new)) = &mut self.ghost else { return };
+        if !std::mem::take(new) { return; }
+        let frame = std::mem::take(&mut p.quads);
+        let mut size = (0.0, 0.0);
+        for _ in 0..8 {
+            p.begin(4096.0, 4096.0);
+            size = app.drag_image(p, k);
+            if !p.ran_out() { break; }
+        }
+        let (w, h) = (size.0.ceil() as u32, size.1.ceil() as u32);
+        if w > 0 && h > 0 && let Some((wl, fd)) = shm(&self.globals, &self.q, (w, h)) {
+            paint(&fd, (w, h), p, [0, 0, w as i32, h as i32]);
+            surface.attach(Some(&wl), 0, 0);
+            surface.damage_buffer(0, 0, w as i32, h as i32);
+            if let Some(v) = view { v.set_destination(((w as f32 / k).round() as i32).max(1), ((h as f32 / k).round() as i32).max(1)); }
+            surface.commit();
+            // The compositor keeps the pixels for as long as it shows them.
+            wl.destroy();
+        }
+        p.quads = frame;
+        self.dirty = true;
     }
     /// How many quick presses the last one made.
     pub fn clicks(&self) -> u32 { self.click.3 }
@@ -370,8 +412,7 @@ impl Window {
 
     fn draw(&mut self, app: &mut impl Program, p: &mut Painter) {
         let now = Instant::now();
-        self.streak = if now - self.last < FRESH { self.streak + 1 } else { 0 };
-        (self.last, self.idle, self.dirty) = (now, false, false);
+        self.dirty = false;
         let (size, k) = (self.pixels(), self.scale as f32 / 120.0);
         for _ in 0..8 {
             p.begin(size.0 as f32, size.1 as f32);
@@ -379,6 +420,15 @@ impl Window {
             // A full atlas is emptied and filled again with only what's needed now.
             if !p.ran_out() { break; }
         }
+        // Much of what might have changed something didn't. An animation still needs its next frame.
+        if !self.dirty && self.coming.is_none() && self.shown.1 == p.epoch && self.shown.2 == size && self.shown.0 == p.quads { if std::mem::take(&mut self.acked) { self.surface.commit(); } return; }
+        self.acked = false;
+        self.streak = if now - self.last < FRESH { self.streak + 1 } else { 0 };
+        (self.last, self.idle, self.began) = (now, false, Some(now));
+        let new = changed(&self.shown, p, size);
+        self.shown.0.clone_from(&p.quads);
+        (self.shown.1, self.shown.2) = (p.epoch, size);
+        for b in &mut self.buffers { b.old = union(b.old, new); }
         if let Some(r) = &self.coming && let Ok(g) = r.try_recv() {
             self.coming = None;
             match g { Ok(g) => self.gpu = Some(g), Err(e) => { eprintln!("bowu: 不用显卡：{e}"); self.no_gpu = true; } }
@@ -386,7 +436,7 @@ impl Window {
         if let Some(v) = &self.view { v.set_destination(self.size.0, self.size.1); }
         if self.gpu.is_some() {
             self.surface.frame(&self.q, ());
-            self.waiting = true;
+            (self.waiting, self.heavy) = (true, true);
             let g = self.gpu.as_mut().unwrap();
             let r = if g.size != size { g.resize(size) } else { Ok(()) }.and_then(|()| g.draw(p)).and_then(|ok| if ok { Ok(true) } else { g.resize(size)?; g.draw(p) });
             match r {
@@ -399,44 +449,33 @@ impl Window {
             std::thread::spawn(move || { tx.send(unsafe { Gpu::new(d as _, s as _, size) }).ok(); w.wake(); });
             self.coming = Some(rx);
         }
-        self.draw_cpu(p, size);
+        self.draw_cpu(p, size, new);
     }
 
-    fn draw_cpu(&mut self, p: &Painter, size: (u32, u32)) {
+    fn draw_cpu(&mut self, p: &Painter, size: (u32, u32), new: [i32; 4]) {
+        let all = [0, 0, size.0 as i32, size.1 as i32];
         self.buffers.retain(|b| b.busy || b.size == size);
-        let len = size.0 as usize * size.1 as usize * 4;
         let i = self.buffers.iter().position(|b| !b.busy).or_else(|| {
-            let shm: wl_shm::WlShm = self.globals.bind(&self.q, 1..=1, ()).ok()?;
-            // SAFETY: a new file of our own, sized before anything maps it.
-            let fd = unsafe { let f = libc::memfd_create(c"bowu".as_ptr(), libc::MFD_CLOEXEC); if f < 0 { return None; } let f = OwnedFd::from_raw_fd(f); if libc::ftruncate(f.as_raw_fd(), len as i64) != 0 { return None; } f };
-            let pool = shm.create_pool(fd.as_fd(), len as i32, &self.q, ());
-            let wl = pool.create_buffer(0, size.0 as i32, size.1 as i32, size.0 as i32 * 4, wl_shm::Format::Argb8888, &self.q, ());
-            pool.destroy();
-            self.buffers.push(Buffer { wl, fd, size, busy: false });
+            let (wl, fd) = shm(&self.globals, &self.q, size)?;
+            self.buffers.push(Buffer { wl, fd, size, busy: false, old: all });
             Some(self.buffers.len() - 1)
         });
         let Some(i) = i else { return };
         let b = &mut self.buffers[i];
-        // SAFETY: the file is `len` bytes, and the compositor isn't reading a buffer that's not busy.
-        unsafe {
-            let at = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, b.fd.as_raw_fd(), 0);
-            if at == libc::MAP_FAILED { return; }
-            let px = std::slice::from_raw_parts_mut(at.cast::<u32>(), len / 4);
-            px.fill(0);
-            p.draw(px, size.0 as usize, [0, 0, size.0 as i32, size.1 as i32]);
-            libc::munmap(at, len);
-        }
-        b.busy = true;
+        if !paint(&b.fd, size, p, b.old) { return; }
+        (b.busy, b.old) = (true, [0; 4]);
         self.surface.attach(Some(&b.wl), 0, 0);
-        self.surface.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+        self.surface.damage_buffer(new[0], new[1], new[2] - new[0], new[3] - new[1]);
         if !self.waiting { self.surface.frame(&self.q, ()); self.waiting = true; }
         self.surface.commit();
     }
 
     /// Lets the driver go, leaving the same picture on screen.
     fn rest(&mut self, app: &mut impl Program, p: &mut Painter) {
-        self.idle = true;
-        if self.gpu.take().is_some() { self.streak = 0; let s = self.pixels(); self.draw_cpu(p, s); }
+        (self.idle, self.heavy) = (true, false);
+        if self.gpu.take().is_some() { self.streak = 0; let s = self.pixels(); self.draw_cpu(p, s, [0, 0, s.0 as i32, s.1 as i32]); }
+        // Each is a whole window of pixels, and only the one on screen is needed.
+        self.buffers.retain(|b| b.busy);
         self.conn.flush().ok();
         p.shrink();
         app.idle();
@@ -444,6 +483,56 @@ impl Window {
         unsafe { libc::malloc_trim(0); }
     }
 }
+/// Pixels shared with the compositor.
+fn shm(g: &GlobalList, q: &QueueHandle<Window>, size: (u32, u32)) -> Option<(wl_buffer::WlBuffer, OwnedFd)> {
+    let len = size.0 as usize * size.1 as usize * 4;
+    let shm: wl_shm::WlShm = g.bind(q, 1..=1, ()).ok()?;
+    // SAFETY: a new file of our own, sized before anything maps it.
+    let fd = unsafe { let f = libc::memfd_create(c"bowu".as_ptr(), libc::MFD_CLOEXEC); if f < 0 { return None; } let f = OwnedFd::from_raw_fd(f); if libc::ftruncate(f.as_raw_fd(), len as i64) != 0 { return None; } f };
+    let pool = shm.create_pool(fd.as_fd(), len as i32, q, ());
+    let wl = pool.create_buffer(0, size.0 as i32, size.1 as i32, size.0 as i32 * 4, wl_shm::Format::Argb8888, q, ());
+    pool.destroy();
+    Some((wl, fd))
+}
+
+/// Draws one part of the frame into such pixels, which nobody may be reading.
+fn paint(fd: &OwnedFd, size: (u32, u32), p: &Painter, part: [i32; 4]) -> bool {
+    let len = size.0 as usize * size.1 as usize * 4;
+    // SAFETY: the file is `len` bytes.
+    unsafe {
+        let at = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), 0);
+        if at == libc::MAP_FAILED { return false; }
+        let px = std::slice::from_raw_parts_mut(at.cast::<u32>(), len / 4);
+        let [x0, y0, x1, y1] = part;
+        for y in y0..y1 { px[y as usize * size.0 as usize..][x0 as usize..x1 as usize].fill(0); }
+        p.draw(px, size.0 as usize, part);
+        libc::munmap(at, len);
+    }
+    true
+}
+
+/// The smallest area with both in it.
+fn union(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    if a[0] >= a[2] || a[1] >= a[3] { return b; }
+    if b[0] >= b[2] || b[1] >= b[3] { return a; }
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+/// The area where a frame differs from the one on screen.
+fn changed(old: &(Vec<Quad>, u32, (u32, u32)), p: &Painter, size: (u32, u32)) -> [i32; 4] {
+    let all = [0, 0, size.0 as i32, size.1 as i32];
+    if old.1 != p.epoch || old.2 != size { return all; }
+    let (a, b) = (&old.0[..], &p.quads[..]);
+    let first = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[first..], &b[first..]);
+    let last = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+    a[..a.len() - last].iter().chain(&b[..b.len() - last]).fold([0; 4], |u, q| {
+        let (r, c) = (q.rect, q.clip);
+        let v = [r[0].max(c[0]).floor() as i32, r[1].max(c[1]).floor() as i32, (r[0] + r[2]).min(c[2]).ceil() as i32, (r[1] + r[3]).min(c[3]).ceil() as i32];
+        union(u, [v[0].max(0), v[1].max(0), v[2].min(all[2]), v[3].min(all[3])])
+    })
+}
+
 impl Drop for Buffer { fn drop(&mut self) { self.wl.destroy(); } }
 
 /// Opens the window and runs until it's closed.
@@ -470,9 +559,9 @@ pub fn run<A: Program>(id: &str, title: &str, size: (i32, i32), min: (i32, i32),
     let waker = Waker(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
     let (sent, inbox) = mpsc::channel();
     let mut w = Window {
-        conn: conn.clone(), q: q.clone(), globals, surface, view, top, seats: vec![], active: 0, size, scale: 120, configured: false, dirty: true, waiting: false, closed: false, buffers: vec![],
-        gpu: None, coming: None, no_gpu: std::env::var_os("BOWU_CPU").is_some(), streak: 0, last: Instant::now(), idle: false, events: vec![], waker, timer: None, sent, inbox, next: 0,
-        click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false,
+        conn: conn.clone(), q: q.clone(), globals, surface, view, top, seats: vec![], active: 0, size, scale: 120, configured: false, acked: false, dirty: true, waiting: false, closed: false, buffers: vec![],
+        gpu: None, coming: None, no_gpu: std::env::var_os("BOWU_CPU").is_some(), streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], waker, timer: None, sent, inbox, next: 0,
+        click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, ghost: None,
     };
     for g in w.globals.contents().clone_list() { if g.interface == "wl_seat" { let r = w.globals.registry().clone(); w.add_seat(&r, g.name, g.version, &q); } }
     conn.flush().ok();
@@ -490,12 +579,14 @@ pub fn run<A: Program>(id: &str, title: &str, size: (i32, i32), min: (i32, i32),
         if w.timer.is_some_and(|t| t <= now) { w.timer = None; w.events.push(Event::Timer); }
         while let Ok(x) = w.inbox.try_recv() { w.events.push(x); }
         if !w.events.is_empty() { for x in std::mem::take(&mut w.events) { app.event(x, &mut w); } continue; }
+        w.draw_ghost(&mut app, &mut p);
         if w.dirty && w.configured && !w.waiting { w.draw(&mut app, &mut p); }
         let resting = !w.idle && w.coming.is_none() && w.configured;
-        if resting && w.last.elapsed() >= REST { w.rest(&mut app, &mut p); }
+        let rest = if w.heavy { REST } else { LONG_REST };
+        if resting && w.last.elapsed() >= rest { w.rest(&mut app, &mut p); }
         conn.flush().ok();
         let Some(guard) = queue.prepare_read() else { continue };
-        let next = w.seats.iter().filter_map(|s| s.2.repeat.map(|r| r.1)).chain(w.timer).chain((resting && !w.idle).then_some(w.last + REST)).min();
+        let next = w.seats.iter().filter_map(|s| s.2.repeat.map(|r| r.1)).chain(w.timer).chain((resting && !w.idle).then_some(w.last + rest)).min();
         let wait = next.map_or(-1, |t| t.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32);
         let mut f = [guard.connection_fd().as_raw_fd(), w.waker.0.as_raw_fd()].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
         unsafe { libc::poll(f.as_mut_ptr(), 2, wait); }
@@ -505,4 +596,32 @@ pub fn run<A: Program>(id: &str, title: &str, size: (i32, i32), min: (i32, i32),
     if let Some(r) = w.coming.take() { r.recv().ok(); }
     w.gpu = None;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paint::Kind;
+
+    #[test]
+    fn only_what_changed_is_drawn_again() {
+        let q = |x: f32, color| Quad { rect: [x, 10.0, 20.0, 20.0], clip: [0.0, 0.0, 100.0, 50.0], uv: [0.0; 4], color, radius: 0.0, line: 0.0, kind: Kind::Rect };
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        let mut p = Painter::new("Sans");
+        p.quads = vec![q(0.0, red), q(30.0, blue), q(60.5, red)];
+        let old = (vec![q(0.0, red), q(30.0, red), q(60.5, red)], p.epoch, (100, 50));
+        assert_eq!(changed(&old, &p, (100, 50)), [30, 10, 50, 30]);
+        assert_eq!(changed(&old, &p, (100, 60)), [0, 0, 100, 60]);
+        // Drawing just that part over the old picture gives the same as drawing it all.
+        let full = |p: &Painter| { let mut v = vec![0u32; 5000]; p.draw(&mut v, 100, [0, 0, 100, 50]); v };
+        let new = full(&p);
+        let now = std::mem::replace(&mut p.quads, old.0);
+        let mut part = full(&p);
+        p.quads = now;
+        for y in 10..30 { part[y * 100 + 30..y * 100 + 50].fill(0); }
+        p.draw(&mut part, 100, [30, 10, 50, 30]);
+        assert!(part == new);
+        p.quads.pop();
+        assert_eq!(changed(&(vec![q(0.0, red), q(30.0, blue), q(60.5, red)], p.epoch, (100, 50)), &p, (100, 50)), [60, 10, 81, 30]);
+    }
 }
