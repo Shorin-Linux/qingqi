@@ -27,8 +27,8 @@ impl Pictures {
         std::thread::spawn(move || {
             while let Ok(first) = rx.recv() {
                 let mut next = Some(first);
-                let exe = std::env::current_exe().unwrap_or_else(|_| "bowu".into());
-                let Ok(mut c) = Command::new(exe).arg("--pictures").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else {
+                // Not by its path: an update may have put another version there.
+                let Ok(mut c) = Command::new("/proc/self/exe").arg("--pictures").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else {
                     if let Some(w) = next { done(Got { id: w.id, w: 0, h: 0, mask: w.mask, data: vec![] }); }
                     continue;
                 };
