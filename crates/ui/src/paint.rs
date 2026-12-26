@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::font::{Drawn, Fonts, Glyph, Style};
+use crate::font::{Fonts, Glyph, Style};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u32)]
@@ -158,11 +158,10 @@ impl Painter {
 
     fn spot(&mut self, g: &Glyph, size: i32, part: u8) -> Option<Spot> {
         if let Some(s) = self.spots.get(&(g.face, g.id, size, part)) { return *s; }
-        let d = self.fonts.draw(g.face, g.id, size);
+        let d = self.fonts.draw(g.face, g.id, size, part);
         let s = match d {
             None => None,
             Some(d) => {
-                let d = if part > 0 && !d.color { shift(d, part) } else { d };
                 let to = if d.color { &mut self.pictures } else { &mut self.masks };
                 let Some(uv) = to.add(d.w, d.h, &d.data) else { self.full = Some(d.color); return None };
                 Some(Spot { uv, left: d.left as f32, top: d.top as f32, scale: d.scale, color: d.color })
@@ -174,14 +173,6 @@ impl Painter {
 
     /// Draws the frame into premultiplied BGRA pixels, within `area` (x0, y0, x1, y1).
     pub fn draw(&self, out: &mut [u32], width: usize, area: [i32; 4]) { for q in &self.quads { draw(self, q, out, width, area); } }
-}
-
-/// Moves coverage right by quarters of a pixel.
-fn shift(d: Drawn, part: u8) -> Drawn {
-    let (w, k) = (d.w as usize, part as u32 * 64);
-    let mut data = Vec::with_capacity((w + 1) * d.h as usize);
-    for r in d.data.chunks(w) { let mut last = 0u32; for &v in r.iter().chain([&0]) { data.push(((v as u32 * (256 - k) + last * k) >> 8) as u8); last = v as u32; } }
-    Drawn { w: d.w + 1, data, ..d }
 }
 
 /// A colour scaled by coverage, 0 to 256, and what share of the old colour stays. `c` is premultiplied, 0 to 255.
