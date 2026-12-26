@@ -14,6 +14,7 @@ pub mod process;
 pub mod remote;
 pub mod theme;
 pub mod thumbs;
+pub mod trash;
 pub mod watch;
 
 use std::path::{Path, PathBuf};
@@ -45,13 +46,26 @@ pub fn is_executable(p: &Path) -> bool {
 }
 
 pub fn to_uri(p: &Path) -> String {
-    use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
     use std::os::unix::ffi::OsStrExt;
+    format!("file://{}", escape(p.as_os_str().as_bytes()))
+}
+
+pub fn escape(path: &[u8]) -> String {
+    use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
     // What GLib leaves alone, so thumbnail names and clipboard data match GTK apps.
     const SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'/').remove(b'-').remove(b'_').remove(b'.').remove(b'~')
         .remove(b'!').remove(b'$').remove(b'&').remove(b'\'').remove(b'(').remove(b')').remove(b'*').remove(b'+')
         .remove(b',').remove(b';').remove(b'=').remove(b':').remove(b'@');
-    format!("file://{}", percent_encode(p.as_os_str().as_bytes(), SET))
+    percent_encode(path, SET).to_string()
+}
+
+/// A time as the user's clock shows it.
+pub fn local(t: std::time::SystemTime, between: &str, seconds: bool) -> String {
+    let s = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
+    // SAFETY: both point to live values, and all zeros is a valid `tm`.
+    let m = unsafe { let mut m = std::mem::zeroed(); libc::localtime_r(&s, &mut m); m };
+    let end = if seconds { format!(":{:02}", m.tm_sec) } else { String::new() };
+    format!("{}-{:02}-{:02}{between}{:02}:{:02}{end}", m.tm_year + 1900, m.tm_mon + 1, m.tm_mday, m.tm_hour, m.tm_min)
 }
 
 pub fn from_uri(uri: &str) -> Option<PathBuf> {

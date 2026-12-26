@@ -42,6 +42,8 @@ impl Icons {
                 if let Some(t) = read(&names[i]) { for p in &t.parents { if p != "hicolor" && !names.contains(p) { names.push(p.clone()); } } out.push(t); }
                 i += 1;
             }
+            // A theme that's gone shouldn't leave the window without pictures.
+            if !names.iter().any(|n| n == "Adwaita") { out.extend(read("Adwaita")); }
             out.extend(read("hicolor"));
             out
         })
