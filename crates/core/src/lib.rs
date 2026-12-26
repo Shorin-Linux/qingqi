@@ -5,6 +5,7 @@ pub mod apps;
 pub mod archive;
 pub mod custom;
 pub mod list;
+pub mod memory;
 pub mod mime;
 pub mod ops;
 pub mod places;
