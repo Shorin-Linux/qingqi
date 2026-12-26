@@ -76,7 +76,7 @@ impl Keymap {
                 let first = |l: u32| { let mut v = std::ptr::null(); (xkb_keymap_key_get_syms_by_level(self.map, code, l, 0, &mut v) > 0).then(|| char::from_u32(xkb_keysym_to_utf32(*v))).flatten().filter(|c| !c.is_control()) };
                 let c = first(now).filter(char::is_ascii).or_else(|| (0..xkb_keymap_num_layouts_for_key(self.map, code)).filter_map(first).find(char::is_ascii)).or_else(|| char::from_u32(xkb_keysym_to_utf32(sym)))?;
                 if m.alt { return Some(Key::Text(c.to_string())); }
-                return Some(Key::Command(c.to_ascii_lowercase()));
+                return (!c.is_control()).then(|| Key::Command(c.to_ascii_lowercase()));
             }
             if !self.compose.is_null() && xkb_compose_state_feed(self.compose, sym) == 1 {
                 match xkb_compose_state_get_status(self.compose) {

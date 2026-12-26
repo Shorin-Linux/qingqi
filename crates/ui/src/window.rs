@@ -168,7 +168,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, u32> for Window {
         let Some(i) = s.seat(*name) else { return };
         let t = &mut s.seats[i].2;
         match e {
-            E::Keymap { fd, .. } => { let mut b = vec![]; let mut f = std::fs::File::from(fd); if f.read_to_end(&mut b).is_ok() { t.keymap = Keymap::new(&String::from_utf8_lossy(&b)); } }
+            // Everyone given this file shares its position, so read from a fixed place.
+            E::Keymap { fd, size, .. } => { let mut b = vec![0; size as usize]; if std::os::unix::fs::FileExt::read_exact_at(&std::fs::File::from(fd), &mut b, 0).is_ok() { t.keymap = Keymap::new(&String::from_utf8_lossy(&b)); } }
             E::Enter { serial, .. } => { t.serial = serial; s.active = i; s.events.push(Event::Focus(true)); }
             E::Leave { .. } => { t.repeat = None; if t.mods != Mods::default() { t.mods = Mods::default(); s.events.push(Event::Mods(t.mods)); } s.events.push(Event::Focus(false)); }
             E::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => if let Some(k) = &mut t.keymap { let m = k.update(mods_depressed, mods_latched, mods_locked, group); if m != t.mods { t.mods = m; s.events.push(Event::Mods(m)); } },
