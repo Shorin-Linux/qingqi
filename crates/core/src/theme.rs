@@ -1,0 +1,163 @@
+//! The user's GTK 3 look: named colours from gtk.css and what it imports, icon theme and font.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// sRGB with alpha, each 0 to 1.
+pub type Rgba = [f32; 4];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Theme {
+    /// Sidebar, toolbar and status bar.
+    pub chrome: Rgba,
+    pub view: Rgba,
+    pub text: Rgba,
+    pub accent: Rgba,
+    pub accent_text: Rgba,
+    pub menu: Rgba,
+    pub border: Rgba,
+    pub selected: Rgba,
+    pub icon_theme: String,
+    pub font: String,
+    pub font_size: f32,
+}
+
+type Defs = HashMap<String, String>;
+
+fn read_css(path: &Path, defs: &mut Defs, depth: u8) {
+    let Ok(css) = std::fs::read_to_string(path) else { return };
+    let mut css = css.as_str();
+    let mut clean = String::with_capacity(css.len());
+    while let Some((a, b)) = css.split_once("/*") {
+        clean.push_str(a);
+        css = b.split_once("*/").map_or("", |x| x.1);
+    }
+    clean.push_str(css);
+    for part in clean.split(';') {
+        // A rule's closing brace can come before the statement.
+        let part = part.rsplit(['}', '{']).next().unwrap_or("").trim();
+        if let Some(d) = part.strip_prefix("@define-color") {
+            if let Some((name, value)) = d.trim().split_once(char::is_whitespace) { defs.insert(name.into(), value.trim().into()); }
+        } else if let Some(i) = part.strip_prefix("@import") && depth < 8 {
+            let f = i.trim().trim_start_matches("url(").trim_end_matches(')').trim_matches(['"', '\'']);
+            let f = f.strip_prefix("file://").unwrap_or(f);
+            read_css(&path.parent().unwrap_or(Path::new("/")).join(f), defs, depth + 1);
+        }
+    }
+}
+
+/// Splits at commas that aren't inside brackets.
+fn args(s: &str) -> Vec<&str> {
+    let (mut depth, mut from, mut out) = (0, 0, vec![]);
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => { out.push(s[from..i].trim()); from = i + 1; }
+            _ => {}
+        }
+    }
+    out.push(s[from..].trim());
+    out
+}
+
+fn eval(s: &str, defs: &Defs, depth: u8) -> Option<Rgba> {
+    if depth > 16 { return None; }
+    let s = s.trim();
+    if let Some(name) = s.strip_prefix('@') { return eval(defs.get(name)?, defs, depth + 1); }
+    if let Some(h) = s.strip_prefix('#') {
+        let h = if h.len() == 3 { h.chars().flat_map(|c| [c, c]).collect() } else { h.to_owned() };
+        let p = |i: usize| h.get(i..i + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).map(|v| f32::from(v) / 255.0);
+        return Some([p(0)?, p(2)?, p(4)?, if h.len() == 8 { p(6)? } else { 1.0 }]);
+    }
+    match s { "white" => return Some([1.0; 4]), "black" => return Some([0.0, 0.0, 0.0, 1.0]), "transparent" => return Some([0.0; 4]), _ => {} }
+    let (f, rest) = s.split_once('(')?;
+    let a = args(rest.strip_suffix(')')?);
+    let num = |i: usize| -> Option<f32> { a.get(i)?.parse().ok() };
+    let col = |i: usize| eval(a.get(i)?, defs, depth + 1);
+    match f.trim() {
+        "mix" => { let (x, y, t) = (col(0)?, col(1)?, num(2)?); Some(std::array::from_fn(|i| x[i] + (y[i] - x[i]) * t)) }
+        "alpha" => { let mut c = col(0)?; c[3] *= num(1)?; Some(c) }
+        "shade" => { let (c, k) = (col(0)?, num(1)?); Some([(c[0] * k).min(1.0), (c[1] * k).min(1.0), (c[2] * k).min(1.0), c[3]]) }
+        "rgb" | "rgba" => Some([num(0)? / 255.0, num(1)? / 255.0, num(2)? / 255.0, num(3).unwrap_or(1.0)]),
+        _ => None,
+    }
+}
+
+fn cache_file() -> PathBuf { crate::cache_dir().join("mifm/interface") }
+
+/// What `gsettings` said last time. Asking it takes a process, which would slow the start down.
+fn cached_interface() -> Option<(String, String, bool)> {
+    let s = std::fs::read_to_string(cache_file()).ok()?;
+    let mut l = s.lines().map(str::to_owned);
+    Some((l.next()?, l.next()?, l.next()? == "dark"))
+}
+
+/// Asks `gsettings` and remembers the answer for [`load`]. True when something changed.
+pub fn refresh_interface() -> bool {
+    let get = |k: &str| {
+        let o = std::process::Command::new("gsettings").args(["get", "org.gnome.desktop.interface", k]).output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().trim_matches('\'').to_owned())
+    };
+    let (Some(icons), Some(font)) = (get("icon-theme"), get("font-name")) else { return false };
+    let new = format!("{icons}\n{font}\n{}\n", if get("color-scheme").is_some_and(|s| s.contains("dark")) { "dark" } else { "light" });
+    let file = cache_file();
+    if std::fs::read_to_string(&file).is_ok_and(|old| old == new) { return false; }
+    std::fs::create_dir_all(file.parent().unwrap()).and_then(|()| std::fs::write(&file, new)).is_ok()
+}
+
+pub fn load() -> Theme {
+    let dir = crate::config_dir().join("gtk-3.0");
+    let mut defs = Defs::new();
+    read_css(&dir.join("colors.css"), &mut defs, 0);
+    read_css(&dir.join("gtk.css"), &mut defs, 0);
+    let ini = std::fs::read_to_string(dir.join("settings.ini")).unwrap_or_default();
+    build(&defs, &ini, cached_interface())
+}
+
+fn build(defs: &Defs, ini: &str, interface: Option<(String, String, bool)>) -> Theme {
+    let ini = |k: &str| ini.lines().find_map(|l| l.split_once('=').filter(|(a, _)| a.trim() == k).map(|(_, v)| v.trim().to_owned()));
+    let (icons, font, dark) = interface.unwrap_or_else(|| (
+        ini("gtk-icon-theme-name").unwrap_or_else(|| "Adwaita".into()),
+        ini("gtk-font-name").unwrap_or_else(|| "Sans 11".into()),
+        ini("gtk-theme-name").is_some_and(|t| t.contains("dark")) || ini("gtk-application-prefer-dark-theme").is_some_and(|v| v == "1" || v == "true"),
+    ));
+    // adw-gtk3's own colours where the user sets none.
+    let c = |name: &str, d: &str, l: &str| eval(&format!("@{name}"), defs, 0).or_else(|| eval(if dark { d } else { l }, defs, 0)).unwrap_or([0.5, 0.5, 0.5, 1.0]);
+    let mix = |a: Rgba, b: Rgba, t: f32| -> Rgba { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t) };
+    let (head, view) = (c("headerbar_bg_color", "#303030", "#ebebeb"), c("view_bg_color", "#1e1e1e", "#ffffff"));
+    let accent = c("accent_bg_color", "#3584e4", "#3584e4");
+    let (font, size) = font.rsplit_once(' ').and_then(|(f, s)| Some((f.to_owned(), s.parse::<f32>().ok()?))).unwrap_or((font.clone(), 11.0));
+    Theme {
+        chrome: mix(head, accent, 0.06),
+        view,
+        text: c("window_fg_color", "#ffffff", "#323232"),
+        accent,
+        accent_text: c("accent_fg_color", "#ffffff", "#ffffff"),
+        menu: c("popover_bg_color", "#383838", "#ffffff"),
+        border: c("borders", "#454545", "#d5d5d5"),
+        selected: eval("@theme_selected_bg_color", defs, 0).unwrap_or_else(|| mix(view, accent, 0.28)),
+        icon_theme: icons,
+        font,
+        // GTK sizes are points at 96 dpi.
+        font_size: size * 96.0 / 72.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colours_follow_references_and_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("c.css"), "@define-color a #ff0000;\n@define-color b @a;").unwrap();
+        std::fs::write(dir.path().join("gtk.css"), "/* @define-color a #000; */ @import url(\"c.css\");\n.x { color: red; }\n@define-color m mix(@b, alpha(#00ff00, 1.0), 0.5);\n@define-color loop @loop;").unwrap();
+        let mut d = Defs::new();
+        read_css(&dir.path().join("gtk.css"), &mut d, 0);
+        assert_eq!(eval("@m", &d, 0), Some([0.5, 0.5, 0.0, 1.0]));
+        assert_eq!(eval("@loop", &d, 0), None);
+        let t = build(&d, "gtk-font-name=Adwaita Sans 12", None);
+        assert_eq!((t.font.as_str(), t.font_size), ("Adwaita Sans", 16.0));
+    }
+}

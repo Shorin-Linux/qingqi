@@ -1,43 +1,63 @@
-//! Directory listing shared by both prototypes. Read-only: nothing here changes files.
+//! Everything mifm does that isn't drawing: listing, file operations, GTK theme, MIME, menu actions.
+
+pub mod actions;
+pub mod apps;
+pub mod list;
+pub mod mime;
+pub mod ops;
+pub mod places;
+pub mod theme;
+pub mod watch;
 
 use std::path::{Path, PathBuf};
-use std::{fs, io};
 
-#[derive(Clone, Debug)]
-pub struct Entry {
-    pub name: String,
-    pub path: PathBuf,
-    pub is_dir: bool,
-    pub size: u64,
+pub fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into())
 }
 
-impl Entry {
-    pub fn size_label(&self) -> String {
-        if self.is_dir { String::new() } else { human_size(self.size) }
-    }
+fn xdg(var: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(fallback))
+}
+pub fn config_dir() -> PathBuf { xdg("XDG_CONFIG_HOME", ".config") }
+pub fn cache_dir() -> PathBuf { xdg("XDG_CACHE_HOME", ".cache") }
+pub fn data_dir() -> PathBuf { xdg("XDG_DATA_HOME", ".local/share") }
+
+/// The user's data folder, then the system's, most important first.
+pub fn data_dirs() -> Vec<PathBuf> {
+    let system = std::env::var("XDG_DATA_DIRS").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    std::iter::once(data_dir()).chain(system.split(':').map(PathBuf::from)).collect()
 }
 
-/// Lists `dir`, folders first, then by name ignoring case.
-pub fn list(dir: &Path, hidden: bool) -> io::Result<Vec<Entry>> {
-    let mut out = Vec::new();
-    for e in fs::read_dir(dir)? {
-        let e = e?;
-        let name = e.file_name().to_string_lossy().into_owned();
-        if !hidden && name.starts_with('.') {
-            continue;
-        }
-        let path = e.path();
-        // Follows symlinks, so a link to a folder opens as one; broken links still show up.
-        let meta = fs::metadata(&path).or_else(|_| e.metadata());
-        let (is_dir, size) = meta.map_or((false, 0), |m| (m.is_dir(), m.len()));
-        out.push(Entry { name, path, is_dir, size });
-    }
-    out.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
-    Ok(out)
+pub fn find_program(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| is_executable(p))
+}
+
+pub fn is_executable(p: &Path) -> bool {
+    p.is_file() && rustix::fs::access(p, rustix::fs::Access::EXEC_OK).is_ok()
+}
+
+pub fn to_uri(p: &Path) -> String {
+    use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
+    use std::os::unix::ffi::OsStrExt;
+    // What GLib leaves alone, so thumbnail names and clipboard data match GTK apps.
+    const SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'/').remove(b'-').remove(b'_').remove(b'.').remove(b'~')
+        .remove(b'!').remove(b'$').remove(b'&').remove(b'\'').remove(b'(').remove(b')').remove(b'*').remove(b'+')
+        .remove(b',').remove(b';').remove(b'=').remove(b':').remove(b'@');
+    format!("file://{}", percent_encode(p.as_os_str().as_bytes(), SET))
+}
+
+pub fn from_uri(uri: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let rest = uri.strip_prefix("file://")?;
+    let path = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !path.starts_with('/') { return None; }
+    let bytes: Vec<u8> = percent_encoding::percent_decode_str(path).collect();
+    Some(std::ffi::OsString::from_vec(bytes).into())
 }
 
 pub fn human_size(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     let (mut v, mut u) = (n as f64, 0);
     while v >= 1024.0 && u + 1 < UNITS.len() {
         v /= 1024.0;
@@ -46,30 +66,23 @@ pub fn human_size(n: u64) -> String {
     if u == 0 { format!("{n} B") } else { format!("{v:.1} {}", UNITS[u]) }
 }
 
-/// The folder given on the command line, or the home folder.
-pub fn start_dir() -> PathBuf {
-    std::env::args_os().nth(1).map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(PathBuf::from)).unwrap_or_else(|| "/".into())
-}
-
-/// Sidebar places that exist.
-pub fn places() -> Vec<(String, PathBuf)> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let mut v = vec![("主目录".to_owned(), home.clone())];
-    for (label, dir) in [("下载", "Downloads"), ("文档", "Documents"), ("图片", "Pictures"), ("视频", "Videos"), ("音乐", "Music"), ("项目", "Projects")] {
-        v.push((label.to_owned(), home.join(dir)));
-    }
-    v.push(("文件系统".to_owned(), "/".into()));
-    v.retain(|(_, p)| p.is_dir());
-    v
-}
-
-pub fn matches(e: &Entry, query: &str) -> bool {
-    query.is_empty() || e.name.to_lowercase().contains(&query.to_lowercase())
+pub fn free_space(p: &Path) -> Option<u64> {
+    let s = rustix::fs::statvfs(p).ok()?;
+    Some(s.f_bavail * s.f_frsize)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uris_round_trip() {
+        let p = Path::new("/tmp/测试 #1%.txt");
+        assert_eq!(to_uri(p), "file:///tmp/%E6%B5%8B%E8%AF%95%20%231%25.txt");
+        assert_eq!(from_uri(&to_uri(p)).unwrap(), p);
+        assert_eq!(from_uri("file://other/x"), None);
+        assert_eq!(from_uri("https://a/b"), None);
+    }
 
     #[test]
     fn sizes() {
