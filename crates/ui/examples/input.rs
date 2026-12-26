@@ -30,4 +30,4 @@ impl Program for T {
     }
     fn idle(&mut self) { bowu_core::memory::release(); common::mem("idle"); }
 }
-fn main() { run("bowu-ui-test", "bowu-ui-test", (1000, 740), (480, 320), "Adwaita Sans", |_| T { edit: TextEdit::new(""), off: 0.0, held: None }).unwrap(); }
+fn main() { run("bowu-ui-test", "bowu-ui-test", None, (1000, 740), (480, 320), "Adwaita Sans", |_| T { edit: TextEdit::new(""), off: 0.0, held: None }).unwrap(); }

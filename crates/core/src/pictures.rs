@@ -102,6 +102,7 @@ fn drawn(path: &CStr, px: u32) -> Option<(u32, u32, Vec<u8>)> {
     unsafe {
         let own = match path.to_bytes() {
             b"own:format-text-code-symbolic" => Some(("fill='none' stroke='#fff' stroke-width='1.6'", "M4 5 1 8l3 3M12 5l3 3-3 3M9.5 2.5l-3 11")),
+            b"own:winc-symbolic" => Some(("fill='none' stroke='#fff' stroke-width='1.6'", "M1.500 4 4.600 12.500 8 5l3.400 7.500L14.500 4")),
             // The theme's "copy" with a slash cut out of the front sheet, so both weigh the same.
             b"own:copy-path-symbolic" => Some(("fill='#fff' fill-rule='evenodd'", "M3 1h8a1 1 0 0 1 1 1v1H4v9H3a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1zM6 4h8a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM10.700 6h2l-3.400 8h-2z")),
             _ => None,

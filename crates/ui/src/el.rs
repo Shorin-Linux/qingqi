@@ -96,6 +96,14 @@ impl<S> El<S> {
     pub fn cut(mut self, c: Cut) -> Self { if let Some(t) = &mut self.text { t.cut = c; } self }
     pub fn text_center(mut self) -> Self { if let Some(t) = &mut self.text { t.center = true; } self }
 
+    /// Only to look at: presses go to what's below, and what was under the pointer stays lit.
+    pub fn still(mut self, hot: &str) -> Self {
+        if let Some(h) = self.hover.take() && !hot.is_empty() && self.key == hot { self.fill = h; }
+        self.action = None;
+        self.kids = self.kids.into_iter().map(|k| k.still(hot)).collect();
+        self
+    }
+
     pub fn line(mut self, v: f32) -> Self { if let Some(t) = &mut self.text { t.line = v; } self }
 
     fn flow(&self) -> impl Iterator<Item = &El<S>> { self.kids.iter().filter(|k| k.pin.is_none()) }

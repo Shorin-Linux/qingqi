@@ -41,7 +41,7 @@ pub fn run(c: &mut Command, input: &str, p: &Progress, tick: impl Fn(u32), line:
 
 /// Has the kernel stop `c` when the thread that starts it ends, which covers bowu being killed or crashing.
 /// That thread has to wait for `c`, as `run` does.
-fn die_with_us(c: &mut Command) {
+pub fn die_with_us(c: &mut Command) {
     use std::os::unix::process::CommandExt;
     unsafe extern "C" { fn prctl(option: i32, ...) -> i32; }
     const PR_SET_PDEATHSIG: i32 = 1;

@@ -40,6 +40,35 @@ fn parse(db: &mut Db, s: &'static str) {
     }
 }
 
+/// What each type is a kind of, and other names for types.
+#[derive(Default)]
+struct Kin { parents: HashMap<&'static str, Vec<&'static str>>, alias: HashMap<&'static str, &'static str> }
+
+fn kin() -> &'static Kin {
+    static KIN: OnceLock<Kin> = OnceLock::new();
+    KIN.get_or_init(|| {
+        let mut k = Kin::default();
+        for dir in crate::data_dirs() {
+            let lines = |f: &str| std::fs::read_to_string(dir.join("mime").join(f)).unwrap_or_default().leak().lines().filter_map(|l| l.split_once(' '));
+            for (a, b) in lines("subclasses") { k.parents.entry(a).or_default().push(b); }
+            for (a, b) in lines("aliases") { k.alias.entry(a).or_insert(b); }
+        }
+        k
+    })
+}
+
+/// Whether a type is `want` or a kind of it. `want` may be like "image/*".
+pub fn is_a(mime: &str, want: &str) -> bool { related(kin(), mime, want, 0) }
+
+fn related(k: &Kin, mime: &str, want: &str, depth: u8) -> bool {
+    let real = |m| k.alias.get(m).copied().unwrap_or(m);
+    // Aliases may lead elsewhere, so these look at the name as it is too.
+    if want == "*" || want == "*/*" || want.strip_suffix('*').is_some_and(|w| w.ends_with('/') && (mime.starts_with(w) || real(mime).starts_with(w))) { return true; }
+    let (mime, want) = (real(mime), real(want));
+    mime == want || want == UNKNOWN && !mime.starts_with("inode/") || want == "text/plain" && mime.starts_with("text/")
+        || depth < 8 && k.parents.get(mime).is_some_and(|p| p.iter().any(|p| related(k, p, want, depth + 1)))
+}
+
 pub const UNKNOWN: &str = "application/octet-stream";
 
 pub fn of_name(name: &str) -> &'static str {
@@ -115,6 +144,13 @@ mod tests {
     fn types_have_names() {
         let x = "<comment>Zip archive</comment><comment xml:lang=\"zh-Hans-CN\">Zip &amp; 归档</comment><comment xml:lang=\"de\">Zip-Archiv</comment>";
         assert_eq!(["zh_CN", "de_AT", "C"].map(|l| comment(x, l).unwrap()), ["Zip & 归档", "Zip-Archiv", "Zip archive"]);
+    }
+    #[test]
+    fn types_have_kin() {
+        let k = Kin { parents: HashMap::from([("image/svg+xml", vec!["application/xml"]), ("application/xml", vec!["text/plain"]), ("a/loop", vec!["a/loop"])]), alias: HashMap::from([("image/jpg", "image/jpeg")]) };
+        let is = |m, w| related(&k, m, w, 0);
+        assert!(is("image/png", "image/*") && is("image/jpeg", "image/jpg") && is("image/svg+xml", "text/plain") && is("text/x-c", "text/plain") && is("a/b", UNKNOWN));
+        assert!(!is("image/png", "image/jpeg") && !is("imagex/png", "image/*") && !is("inode/directory", UNKNOWN) && !is("a/loop", "b/c"));
     }
     #[test]
     fn longest_suffix_wins() {

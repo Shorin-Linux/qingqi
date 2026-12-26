@@ -16,6 +16,7 @@ use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_ma
 use wayland_protocols::wp::text_input::zv3::client::{zwp_text_input_manager_v3::ZwpTextInputManagerV3, zwp_text_input_v3::{self, ZwpTextInputV3}};
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1};
+use wayland_protocols::xdg::foreign::zv2::client::{zxdg_imported_v2::ZxdgImportedV2, zxdg_importer_v2::ZxdgImporterV2};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::gpu::Gpu;
@@ -101,7 +102,7 @@ const LONG_REST: Duration = Duration::from_secs(10);
 const HIDDEN: Duration = Duration::from_millis(500);
 
 macro_rules! quiet { ($($t:ty),* $(,)?) => { $(impl Dispatch<$t, ()> for Window { fn event(_: &mut Self, _: &$t, _: <$t as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} })* } }
-quiet!(wl_compositor::WlCompositor, wl_surface::WlSurface, wl_shm::WlShm, wl_shm_pool::WlShmPool, WpViewporter, WpViewport, WpFractionalScaleManagerV1, wl_data_device_manager::WlDataDeviceManager, WpCursorShapeManagerV1, WpCursorShapeDeviceV1, ZwpTextInputManagerV3, ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
+quiet!(wl_compositor::WlCompositor, wl_surface::WlSurface, wl_shm::WlShm, wl_shm_pool::WlShmPool, WpViewporter, WpViewport, WpFractionalScaleManagerV1, wl_data_device_manager::WlDataDeviceManager, WpCursorShapeManagerV1, WpCursorShapeDeviceV1, ZwpTextInputManagerV3, ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ZxdgImporterV2, ZxdgImportedV2);
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Window {
     fn event(s: &mut Self, r: &wl_registry::WlRegistry, e: wl_registry::Event, _: &GlobalListContents, _: &Connection, q: &QueueHandle<Self>) {
@@ -547,8 +548,9 @@ fn changed(old: &(Vec<Quad>, u32, (u32, u32)), p: &Painter, size: (u32, u32)) ->
 
 impl Drop for Buffer { fn drop(&mut self) { self.wl.destroy(); } }
 
-/// Opens the window and runs until it's closed.
-pub fn run<A: Program>(id: &str, title: &str, size: (i32, i32), min: (i32, i32), family: &str, make: impl FnOnce(&mut Window) -> A) -> Result<(), String> {
+/// Opens the window and runs until it's closed. `parent` is another program's window it belongs to, as
+/// that program exported it.
+pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, i32), min: (i32, i32), family: &str, make: impl FnOnce(&mut Window) -> A) -> Result<(), String> {
     let e = |x: &dyn std::fmt::Display| x.to_string();
     let fonts = std::thread::spawn(crate::font::prepare);
     let conn = Connection::connect_to_env().map_err(|x| e(&x))?;
@@ -565,6 +567,8 @@ pub fn run<A: Program>(id: &str, title: &str, size: (i32, i32), min: (i32, i32),
     top.set_title(title.into());
     top.set_min_size(min.0, min.1);
     if let Ok(m) = globals.bind::<ZxdgDecorationManagerV1, _, _>(&q, 1..=1, ()) { m.get_toplevel_decoration(&top, &q, ()).set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide); }
+    // Before the first commit, so the compositor places it as a dialog. Letting go of it would undo that.
+    let _parent = parent.and_then(|h| { let i = globals.bind::<ZxdgImporterV2, _, _>(&q, 1..=1, ()).ok()?.import_toplevel(h.into(), &q, ()); i.set_parent_of(&surface); Some(i) });
     surface.commit();
     let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     if fd < 0 { return Err(std::io::Error::last_os_error().to_string()); }
