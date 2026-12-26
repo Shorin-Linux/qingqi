@@ -2,10 +2,13 @@
 
 pub mod actions;
 pub mod apps;
+pub mod archive;
+pub mod custom;
 pub mod list;
 pub mod mime;
 pub mod ops;
 pub mod places;
+pub mod process;
 pub mod remote;
 pub mod theme;
 pub mod thumbs;
