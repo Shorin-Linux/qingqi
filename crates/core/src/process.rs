@@ -39,7 +39,7 @@ pub fn run(c: &mut Command, input: &str, p: &Progress, tick: impl Fn(u32), line:
     })
 }
 
-/// Has the kernel stop `c` when the thread that starts it ends, which covers mifm being killed or crashing.
+/// Has the kernel stop `c` when the thread that starts it ends, which covers bowu being killed or crashing.
 /// That thread has to wait for `c`, as `run` does.
 fn die_with_us(c: &mut Command) {
     use std::os::unix::process::CommandExt;
@@ -69,7 +69,7 @@ impl TempDir {
     pub fn new(dir: &Path) -> io::Result<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         loop {
-            let p = dir.join(format!(".mifm-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed)));
+            let p = dir.join(format!(".bowu-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed)));
             match std::fs::create_dir(&p) { Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {} r => return r.map(|()| TempDir(p)) }
         }
     }

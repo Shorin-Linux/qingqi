@@ -84,7 +84,7 @@ fn eval(s: &str, defs: &Defs, depth: u8) -> Option<Rgba> {
     }
 }
 
-fn cache_file() -> PathBuf { crate::cache_dir().join("mifm/interface") }
+fn cache_file() -> PathBuf { crate::cache_dir().join("bowu/interface") }
 
 /// What `gsettings` said last time. Asking it takes a process, which would slow the start down.
 fn cached_interface() -> Option<(String, String, bool)> {

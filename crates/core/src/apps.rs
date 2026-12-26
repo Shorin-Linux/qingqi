@@ -83,7 +83,7 @@ pub fn for_mime<'a>(apps: &'a [App], mime: &str) -> Vec<&'a App> {
     out
 }
 
-/// Starts a program that outlives mifm and stays out of its terminal.
+/// Starts a program that outlives bowu and stays out of its terminal.
 pub fn spawn(cmd: &mut Command) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().map_err(|e| format!("{}：{e}", cmd.get_program().to_string_lossy()))?;

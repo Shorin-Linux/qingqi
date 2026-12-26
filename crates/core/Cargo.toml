@@ -1,5 +1,5 @@
 [package]
-name = "mifm-core"
+name = "bowu-core"
 version.workspace = true
 edition.workspace = true
 

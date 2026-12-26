@@ -1,4 +1,4 @@
-//! Everything mifm does that isn't drawing: listing, file operations, GTK theme, MIME, menu actions.
+//! Everything bowu does that isn't drawing: listing, file operations, GTK theme, MIME, menu actions.
 
 pub mod actions;
 pub mod apps;
