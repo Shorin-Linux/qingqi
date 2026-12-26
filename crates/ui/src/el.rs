@@ -10,10 +10,10 @@ pub type Color = [u8; 4];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cut { /** Runs past its box. */ No, End, Middle, /** Up to this many lines. */ Wrap(usize) }
-pub struct Text { pub text: String, pub size: f32, pub bold: bool, pub color: Color, pub cut: Cut, pub center: bool }
+pub struct Text { pub text: String, pub size: f32, pub bold: bool, pub color: Color, pub cut: Cut, pub center: bool, /** Points per line, or 0 for the font's own. */ pub line: f32 }
 
 /// A text field's contents, and where they ended up.
-pub struct Field { pub text: String, hint: String, size: f32, color: Color, dim: Color, select: Color, sel: (usize, usize), pre: std::ops::Range<usize>, focused: bool, secret: bool, /** Places the caret can be: byte in the drawn text, and points from the left. */ stops: Vec<(usize, f32)>, shift: f32, /** The caret, for the input method. */ pub caret: Rect }
+pub struct Field { pub text: String, hint: String, size: f32, color: Color, dim: Color, select: Color, sel: (usize, usize), pre: std::ops::Range<usize>, pub focused: bool, pub secret: bool, /** Places the caret can be: byte in the drawn text, and points from the left. */ stops: Vec<(usize, f32)>, shift: f32, /** The caret, for the input method. */ pub caret: Rect }
 
 /// `S` is what a press does: the program's own command type, so a frame needs no boxed closures.
 pub struct El<S> {
@@ -21,18 +21,18 @@ pub struct El<S> {
     row: bool, w: Option<f32>, h: Option<f32>, full: (bool, bool), max_h: f32, grow: f32, gap: f32, /** Left, top, right, bottom. */ pad: Rect, center: (bool, bool),
     /// Out of the flow: distances from the left, top, right and bottom.
     pin: Option<[Option<f32>; 4]>,
-    fill: Color, hover: Option<Color>, border: Option<Color>, shadow: f32, radius: f32,
+    fill: Color, hover: Option<Color>, press: Option<Color>, border: Option<(Color, f32)>, shadow: f32, radius: f32,
     /// How far it's scrolled, if it scrolls.
     pub scroll: Option<f32>, pub content: f32,
     pub rect: Rect,
 }
 
 pub fn el<S>() -> El<S> {
-    El { key: String::new(), label: String::new(), action: None, text: None, pic: None, field: None, kids: vec![], row: false, w: None, h: None, full: (false, false), max_h: f32::MAX, grow: 0.0, gap: 0.0, pad: [0.0; 4], center: (false, false), pin: None, fill: [0; 4], hover: None, border: None, shadow: 0.0, radius: 0.0, scroll: None, content: 0.0, rect: [0.0; 4] }
+    El { key: String::new(), label: String::new(), action: None, text: None, pic: None, field: None, kids: vec![], row: false, w: None, h: None, full: (false, false), max_h: f32::MAX, grow: 0.0, gap: 0.0, pad: [0.0; 4], center: (false, false), pin: None, fill: [0; 4], hover: None, press: None, border: None, shadow: 0.0, radius: 0.0, scroll: None, content: 0.0, rect: [0.0; 4] }
 }
 pub fn col<S>() -> El<S> { el() }
 pub fn row<S>() -> El<S> { El { row: true, ..el() } }
-pub fn text<S>(t: impl Into<String>, size: f32, color: Color) -> El<S> { El { text: Some(Text { text: t.into(), size, bold: false, color, cut: Cut::No, center: false }), ..el() } }
+pub fn text<S>(t: impl Into<String>, size: f32, color: Color) -> El<S> { El { text: Some(Text { text: t.into(), size, bold: false, color, cut: Cut::No, center: false, line: 0.0 }), ..el() } }
 
 pub fn picture<S>(p: Option<Rc<Pixels>>, size: f32, tint: Color) -> El<S> { El { pic: p.map(|p| (p, tint)), ..el() }.size(size, size) }
 pub fn field<S>(e: &TextEdit, hint: &str, size: f32, color: Color, dim: Color, select: Color) -> El<S> {
@@ -79,13 +79,18 @@ impl<S> El<S> {
     pub fn pin(mut self, l: Option<f32>, t: Option<f32>, r: Option<f32>, b: Option<f32>) -> Self { self.pin = Some([l, t, r, b]); self }
     pub fn fill(mut self, c: Color) -> Self { self.fill = c; self }
     pub fn hover(mut self, c: Color) -> Self { self.hover = Some(c); self }
-    pub fn border(mut self, c: Color) -> Self { self.border = Some(c); self }
+    pub fn border(mut self, c: Color) -> Self { self.border = Some((c, 0.0)); self }
+    /// An outline this many points wide.
+    pub fn ring(mut self, c: Color, w: f32) -> Self { self.border = Some((c, w)); self }
+    pub fn press(mut self, c: Color) -> Self { self.press = Some(c); self }
     pub fn shadow(mut self, v: f32) -> Self { self.shadow = v; self }
     pub fn radius(mut self, v: f32) -> Self { self.radius = v; self }
     pub fn scroll(mut self, at: f32) -> Self { self.scroll = Some(at); self }
     pub fn bold(mut self) -> Self { if let Some(t) = &mut self.text { t.bold = true; } self }
     pub fn cut(mut self, c: Cut) -> Self { if let Some(t) = &mut self.text { t.cut = c; } self }
     pub fn text_center(mut self) -> Self { if let Some(t) = &mut self.text { t.center = true; } self }
+
+    pub fn line(mut self, v: f32) -> Self { if let Some(t) = &mut self.text { t.line = v; } self }
 
     fn flow(&self) -> impl Iterator<Item = &El<S>> { self.kids.iter().filter(|k| k.pin.is_none()) }
 
@@ -100,7 +105,7 @@ impl<S> El<S> {
             let st = style(t, k);
             let lines = fit(p, &t.text, st, inner * k, t.cut);
             let wide = lines.iter().map(|l| p.line(l, st).width).fold(0.0, f32::max) / k;
-            (wide.min(inner), lines.len() as f32 * p.fonts.line(st).1 / k)
+            (wide.min(inner), lines.len() as f32 * if t.line > 0.0 { t.line } else { p.fonts.line(st).1 / k })
         } else {
             let n = self.flow().count();
             let gaps = self.gap * n.saturating_sub(1) as f32;
@@ -177,18 +182,19 @@ impl<S> El<S> {
         self.kids.iter().rev().find_map(|c| c.hit(x, y, want)).or_else(|| (inside && want(self)).then_some(self))
     }
 
-    pub fn paint(&self, p: &mut Painter, k: f32, hot: &str) {
+    pub fn paint(&self, p: &mut Painter, k: f32, hot: &str, down: bool) {
         let r = self.rect.map(|v| (v * k).round());
         let c = p.clip;
         // Shadows and pinned children may reach outside, plain content doesn't.
         if self.scroll.is_some() && (r[1] >= c[3] || r[1] + r[3] <= c[1]) { return; }
         if self.shadow > 0.0 { p.shadow([r[0], r[1] + self.shadow * k / 4.0, r[2], r[3]], self.radius * k, self.shadow * k, [0, 0, 0, 102]); }
         p.rect(r, self.radius * k, self.fill);
-        if let Some(h) = self.hover && !hot.is_empty() && self.key == hot { p.rect(r, self.radius * k, h); }
-        if let Some(b) = self.border { p.outline(r, self.radius * k, k.round().max(1.0), b); }
+        if let Some(h) = self.hover && !hot.is_empty() && self.key == hot { p.rect(r, self.radius * k, if down { self.press.unwrap_or(h) } else { h }); }
+        if let Some((b, w)) = self.border { p.outline(r, self.radius * k, (w * k).round().max(k.round()).max(1.0), b); }
         if let Some(t) = &self.text {
             let st = style(t, k);
-            let (up, high) = p.fonts.line(st);
+            let (mut up, mut high) = p.fonts.line(st);
+            if t.line > 0.0 { up += (t.line * k - high) / 2.0; high = t.line * k; }
             for (i, s) in fit(p, &t.text, st, r[2] - (self.pad[0] + self.pad[2]) * k, t.cut).iter().enumerate() {
                 let l = p.line(s, st);
                 p.text(&l, st, r[0] + self.pad[0] * k + if t.center { ((r[2] - l.width) / 2.0).max(0.0) } else { 0.0 }, r[1] + self.pad[1] * k + up + high * i as f32, t.color);
@@ -209,7 +215,7 @@ impl<S> El<S> {
             p.clip = c;
         }
         if self.scroll.is_some() { p.clip = [c[0].max(r[0]), c[1].max(r[1]), c[2].min(r[0] + r[2]), c[3].min(r[1] + r[3])]; }
-        for e in &self.kids { e.paint(p, k, hot); }
+        for e in &self.kids { e.paint(p, k, hot, down); }
         p.clip = c;
     }
 }

@@ -88,7 +88,7 @@ macro_rules! call { ($l:expr, $n:literal, ($($t:ty),*) $(-> $r:ty)?, $($a:expr),
 /// Premultiplied BGRA, or coverage for a mask, at most `px` wide and high.
 fn decode(f: &Path, px: u32, mask: bool) -> Option<(u32, u32, Vec<u8>)> {
     let path = CString::new(f.as_os_str().as_bytes()).ok()?;
-    let svg = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
+    let svg = f.as_os_str().as_bytes().starts_with(b"own:") || f.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
     let (w, h, d) = if svg { drawn(&path, px) } else { None }.or_else(|| read(&path, px))?;
     Some((w, h, if mask { d.chunks_exact(4).map(|p| p[3]).collect() } else { d }))
 }
@@ -97,7 +97,11 @@ fn drawn(path: &CStr, px: u32) -> Option<(u32, u32, Vec<u8>)> {
     let (r, c, g) = (Lib::open(c"librsvg-2.so.2")?, Lib::open(c"libcairo.so.2")?, Lib::open(c"libgobject-2.0.so.0")?);
     // SAFETY: the types are those in librsvg's and cairo's headers, and results are checked before use.
     unsafe {
-        let h = call!(r, c"rsvg_handle_new_from_file", (*const c_char, P) -> P, path.as_ptr(), null_mut());
+        let own = match path.to_bytes() { b"own:format-text-code-symbolic" => Some(("1.6", "M4 5 1 8l3 3M12 5l3 3-3 3M9.5 2.5l-3 11")), b"own:copy-path-symbolic" => Some(("1.5", "M1.5 13.5v-11H6l2 2h6.5v9zM9 7l-2 4")), _ => None };
+        let h = if let Some((width, d)) = own {
+            let s = format!("<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'><path d='{d}' fill='none' stroke='#fff' stroke-width='{width}' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+            call!(r, c"rsvg_handle_new_from_data", (*const u8, usize, P) -> P, s.as_ptr(), s.len(), null_mut())
+        } else { call!(r, c"rsvg_handle_new_from_file", (*const c_char, P) -> P, path.as_ptr(), null_mut()) };
         if h.is_null() { return None; }
         let s = call!(c, c"cairo_image_surface_create", (c_int, c_int, c_int) -> P, 0, px as c_int, px as c_int);
         let cr = call!(c, c"cairo_create", (P) -> P, s);

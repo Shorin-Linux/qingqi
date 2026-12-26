@@ -84,6 +84,9 @@ match self.full.take() {
     /// Whether the atlas ran out, and the frame has to be made again.
     pub fn ran_out(&self) -> bool { self.full.is_some() }
 
+    /// Drops what the old fonts made.
+    pub fn forget(&mut self) { self.lines.clear(); self.spots.clear(); }
+
     /// Lets go of everything that can be drawn again.
     pub fn shrink(&mut self) {
         self.masks.resize(0);

@@ -229,7 +229,8 @@ impl Dispatch<wl_data_device::WlDataDevice, u32> for Window {
                 s.offer_action();
             }
             E::Motion { x, y, .. } => { t.at = (x as f32, y as f32); if t.drag.as_ref().is_some_and(|d| d.1 != 0) { s.events.push(Event::DragOver(x as f32, y as f32)); } }
-            E::Leave => { if let Some((o, _)) = t.drag.take() { o.destroy(); } s.events.push(Event::DragLeave); }
+            // This also comes after a drop, which isn't leaving.
+            E::Leave => if let Some((o, _)) = t.drag.take() { o.destroy(); s.events.push(Event::DragLeave); },
             E::Drop => {
                 let ((x, y), Some((o, serial))) = (t.at, t.drag.take()) else { return };
                 if serial == 0 { o.destroy(); return; }
@@ -355,6 +356,8 @@ impl Window {
         if let Some(d) = &t.device { d.start_drag(Some(&s), &self.surface, None, t.press); }
         self.dragging = Some(s);
     }
+    /// How many quick presses the last one made.
+    pub fn clicks(&self) -> u32 { self.click.3 }
     pub fn is_dragging(&self) -> bool { self.dragging.is_some() }
     /// Whether files held over the window would be moved, not copied.
     pub fn set_drop_move(&mut self, on: bool) { if self.drop_move != on { self.drop_move = on; self.offer_action(); } }
