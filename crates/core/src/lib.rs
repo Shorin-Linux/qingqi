@@ -71,8 +71,9 @@ pub fn local(t: std::time::SystemTime, between: &str, seconds: bool) -> String {
 
 pub fn from_uri(uri: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
-    let rest = uri.strip_prefix("file://")?;
-    let path = rest.strip_prefix("localhost").unwrap_or(rest);
+    let (scheme, rest) = uri.split_at_checked(5)?;
+    if !scheme.eq_ignore_ascii_case("file:") { return None; }
+    let path = match rest.strip_prefix("//") { Some(r) => r.split_at_checked(9).filter(|(h, _)| h.eq_ignore_ascii_case("localhost")).map_or(r, |(_, p)| p), None => rest };
     if !path.starts_with('/') { return None; }
     let bytes: Vec<u8> = percent_encoding::percent_decode_str(path).collect();
     Some(std::ffi::OsString::from_vec(bytes).into())

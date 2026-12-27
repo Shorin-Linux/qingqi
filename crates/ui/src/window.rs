@@ -33,7 +33,7 @@ pub enum Button { Left, Right, Middle, Back, Forward }
 pub enum Event {
     /** `Window::waker` was called. */ Wake,
     /** What `Window::wake_after` asked for. */ Timer,
-    Key(Key), Mods(Mods), Focus(bool),
+    Key(Key), /** The key held down is up again. */ Released, Mods(Mods), Focus(bool),
     Motion(f32, f32), Leave,
     /** `clicks` counts quick presses in one place. */ Down { button: Button, x: f32, y: f32, clicks: u32 },
     Up { button: Button, x: f32, y: f32 },
@@ -195,7 +195,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, u32> for Window {
             E::Key { serial, key, state, .. } => {
                 t.serial = serial;
                 s.active = i;
-                if state == WEnum::Value(wl_keyboard::KeyState::Released) { if t.repeat.is_some_and(|r| r.0 == key) { t.repeat = None; } return; }
+                if state == WEnum::Value(wl_keyboard::KeyState::Released) { if t.repeat.take_if(|r| r.0 == key).is_some() { s.events.push(Event::Released); } return; }
                 let m = t.mods;
                 let Some(k) = &mut t.keymap else { return };
                 if t.rate.0 > 0 && k.repeats(key) { t.repeat = Some((key, Instant::now() + Duration::from_millis(t.rate.1.into()), false)); }
@@ -325,6 +325,8 @@ impl Window {
     pub fn mods(&self) -> Mods { self.seats.get(self.active).map(|s| s.2.mods).unwrap_or_default() }
     /// Whether the last key only comes again because it's held down.
     pub fn is_repeat(&self) -> bool { self.seats.get(self.active).is_some_and(|s| s.2.repeat.is_some_and(|r| r.2)) }
+    /// Whether a key that would come again is down.
+    pub fn is_held(&self) -> bool { self.seats.iter().any(|s| s.2.repeat.is_some()) }
     pub fn set_title(&self, t: &str) { self.top.set_title(t.into()); }
     /// Sends `Event::Timer`, sooner if something already asked for that.
     pub fn wake_after(&mut self, d: Duration) { let t = Instant::now() + d; self.timer = Some(self.timer.map_or(t, |o| o.min(t))); }

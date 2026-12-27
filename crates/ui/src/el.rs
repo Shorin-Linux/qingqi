@@ -91,7 +91,7 @@ impl<S> El<S> {
     pub fn ring(mut self, c: Color, w: f32) -> Self { self.border = Some((c, w)); self }
     pub fn press(mut self, c: Color) -> Self { self.press = Some(c); self }
     pub fn shadow(mut self, v: f32) -> Self { self.shadow = v; self }
-    /// Below 1 it's fainter, and a little higher than its place.
+    /// Below 1 it's fainter. It doesn't move: whole pixels are too coarse for a last slow bit of movement, and something large visibly hops then.
     pub fn shown(mut self, v: f32) -> Self { self.shown = v; self }
     pub fn radius(mut self, v: f32) -> Self { self.radius = v; self }
     pub fn scroll(mut self, at: f32) -> Self { self.scroll = Some(at); self }
@@ -238,8 +238,7 @@ impl<S> El<S> {
         for e in &self.kids { e.paint(p, k, hot, down); }
         p.clip = c;
         if self.shown < 1.0 {
-            let up = ((1.0 - self.shown) * 8.0 * k).round();
-            for q in &mut p.quads[from..] { q.rect[1] -= up; q.color[3] = (q.color[3] as f32 * self.shown) as u8; }
+            for q in &mut p.quads[from..] { q.color[3] = (q.color[3] as f32 * self.shown) as u8; }
         }
     }
 }
@@ -310,6 +309,24 @@ mod tests {
         assert_eq!(e.kids[2].rect, [90.0, 119.0, 8.0, 8.0]);
         assert_eq!(e.hit(5.0, 35.0, &|e| e.action.is_some()).unwrap().key, "5");
         assert!(e.hit(5.0, 10.0, &|e| e.action.is_some()).is_none());
+    }
+    #[test]
+    fn what_appears_stays_in_its_place() {
+        let mut p = Painter::new("sans-serif");
+        let mut at = |shown: f32| {
+            let mut e: El<u8> = col().size(80.0, 40.0).fill([9, 9, 9, 255]).shadow(24.0).child(text("Menu 菜单", 14.0, [255; 4]).w_full()).shown(shown);
+            p.begin(200.0, 200.0);
+            e.layout(&mut p, 1.3, [20.0, 48.0, 80.0, 40.0]);
+            e.paint(&mut p, 1.3, "", false);
+            p.quads.iter().map(|q| (q.rect, q.color[3])).collect::<Vec<_>>()
+        };
+        let rects = |v: &[([f32; 4], u8)]| v.iter().map(|q| q.0).collect::<Vec<_>>();
+        let whole = at(1.0);
+        for shown in [0.1, 0.5, 0.9] {
+            let v = at(shown);
+            assert_eq!(rects(&v), rects(&whole));
+            assert!(v.iter().zip(&whole).all(|(a, b)| a.1 < b.1));
+        }
     }
     #[test]
     fn long_names_are_cut_where_asked() {
