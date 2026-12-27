@@ -130,9 +130,9 @@ mod tests {
 
     /// Whether it can write a file, start a program, reach a server of this machine and one of the network. It can always read.
     fn can(n: Needs) -> [bool; 4] {
-        let d = std::env::current_exe().unwrap().with_file_name(format!("bowu-shut-{n:?}"));
-        std::fs::remove_dir_all(&d).ok();
-        std::fs::create_dir_all(&d).unwrap();
+        // A short path, as those of sockets have to be.
+        let d = std::env::temp_dir().join(format!("bowu-shut-{}-{n:?}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
         std::fs::write(d.join("old"), "x").unwrap();
         let (_near, far) = (UnixListener::bind(d.join("server")).unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
         let (at, e) = (far.local_addr().unwrap(), d.clone());
