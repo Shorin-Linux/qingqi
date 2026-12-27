@@ -107,9 +107,10 @@ pub fn human_size(n: u64) -> String {
     if u == 0 { format!("{n} B") } else { format!("{v:.1} {}", UNITS[u]) }
 }
 
+/// What still fits on the disk this is on. None if there's no telling, as for some network places. May wait for ever on a drive that's gone.
 pub fn free_space(p: &Path) -> Option<u64> {
     let s = rustix::fs::statvfs(p).ok()?;
-    Some(s.f_bavail * s.f_frsize)
+    (s.f_blocks > 0).then(|| s.f_bavail * s.f_frsize)
 }
 
 #[cfg(test)]
