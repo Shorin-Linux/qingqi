@@ -93,12 +93,16 @@ fn cached_interface() -> Option<(String, String, bool)> {
     Some((l.next()?, l.next()?, l.next()? == "dark"))
 }
 
+/// One value from what `gsettings list-recursively` prints: the schema, the key and the value on each line.
+fn setting(all: &str, key: &str) -> Option<String> {
+    all.lines().find_map(|l| l.split_once(' ')?.1.strip_prefix(key)?.strip_prefix(' ')).map(|v| v.trim().trim_matches('\'').to_owned())
+}
+
 /// Asks `gsettings` and remembers the answer for [`load`]. True when something changed.
 pub fn refresh_interface() -> bool {
-    let get = |k: &str| {
-        let o = std::process::Command::new("gsettings").args(["get", "org.gnome.desktop.interface", k]).output().ok()?;
-        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().trim_matches('\'').to_owned())
-    };
+    let Ok(o) = std::process::Command::new("gsettings").args(["list-recursively", "org.gnome.desktop.interface"]).output() else { return false };
+    let all = String::from_utf8_lossy(&o.stdout);
+    let get = |k: &str| setting(&all, k);
     let (Some(icons), Some(font)) = (get("icon-theme"), get("font-name")) else { return false };
     let new = format!("{icons}\n{font}\n{}\n", if get("color-scheme").is_some_and(|s| s.contains("dark")) { "dark" } else { "light" });
     let file = cache_file();
@@ -147,6 +151,12 @@ fn build(defs: &Defs, ini: &str, interface: Option<(String, String, bool)>) -> T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_are_told_apart() {
+        let s = "org.gnome.desktop.interface document-font-name 'Serif 12'\norg.gnome.desktop.interface font-name 'Noto Sans 11'\norg.gnome.desktop.interface gtk-color-scheme ''\norg.gnome.desktop.interface color-scheme 'prefer-dark'\n";
+        assert_eq!(["font-name", "color-scheme", "icon-theme"].map(|k| setting(s, k)), [Some("Noto Sans 11".into()), Some("prefer-dark".into()), None]);
+    }
 
     #[test]
     fn colours_follow_references_and_functions() {
