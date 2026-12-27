@@ -4,6 +4,7 @@ pub mod actions;
 pub mod apps;
 pub mod archive;
 pub mod custom;
+pub mod drives;
 pub mod icons;
 pub mod list;
 pub mod memory;
@@ -107,10 +108,13 @@ pub fn human_size(n: u64) -> String {
     if u == 0 { format!("{n} B") } else { format!("{v:.1} {}", UNITS[u]) }
 }
 
-/// What still fits on the disk this is on. None if there's no telling, as for some network places. May wait for ever on a drive that's gone.
-pub fn free_space(p: &Path) -> Option<u64> {
+/// What still fits on the disk this is on, and all it holds if this is the whole of it. None if there's no telling, as for some network places. May wait for ever on a drive that's gone.
+pub fn free_space(p: &Path) -> Option<(u64, Option<u64>)> {
+    use std::os::unix::fs::MetadataExt;
     let s = rustix::fs::statvfs(p).ok()?;
-    (s.f_blocks > 0).then(|| s.f_bavail * s.f_frsize)
+    let disk = |p: &Path| p.metadata().ok().map(|m| m.dev());
+    let whole = p.parent().is_none_or(|d| disk(d) != disk(p));
+    (s.f_blocks > 0).then(|| (s.f_bavail * s.f_frsize, whole.then(|| s.f_blocks * s.f_frsize)))
 }
 
 #[cfg(test)]
@@ -124,6 +128,12 @@ mod tests {
         assert_eq!(from_uri(&to_uri(p)).unwrap(), p);
         assert_eq!(from_uri("file://other/x"), None);
         assert_eq!(from_uri("https://a/b"), None);
+    }
+
+    #[test]
+    fn only_a_whole_disk_has_a_size() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(free_space(Path::new("/")).unwrap().1.is_some() && free_space(d.path()).unwrap().1.is_none());
     }
 
     #[test]
