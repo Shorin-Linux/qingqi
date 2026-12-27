@@ -17,6 +17,8 @@ pub struct Theme {
     pub menu: Rgba,
     pub border: Rgba,
     pub selected: Rgba,
+    /// The light look made here, as the user has no colours of their own.
+    pub airy: bool,
     pub icon_theme: String,
     pub font: String,
     pub font_size: f32,
@@ -126,13 +128,16 @@ fn build(defs: &Defs, ini: &str, interface: Option<(String, String, bool)>) -> T
         ini("gtk-font-name").unwrap_or_else(|| "Sans 11".into()),
         ini("gtk-theme-name").is_some_and(|t| t.contains("dark")) || ini("gtk-application-prefer-dark-theme").is_some_and(|v| v == "1" || v == "true"),
     ));
-    // adw-gtk3's own colours where the user sets none.
+    const NAMES: [&str; 8] = ["headerbar_bg_color", "view_bg_color", "accent_bg_color", "window_fg_color", "accent_fg_color", "popover_bg_color", "borders", "theme_selected_bg_color"];
+    let airy = !dark && !NAMES.iter().any(|n| defs.contains_key(*n));
+    // adw-gtk3's own colours where the user sets some, but not these.
     let c = |name: &str, d: &str, l: &str| eval(&format!("@{name}"), defs, 0).or_else(|| eval(if dark { d } else { l }, defs, 0)).unwrap_or([0.5, 0.5, 0.5, 1.0]);
     let mix = |a: Rgba, b: Rgba, t: f32| -> Rgba { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t) };
     let (head, view) = (c("headerbar_bg_color", "#303030", "#ebebeb"), c("view_bg_color", "#1e1e1e", "#ffffff"));
     let accent = c("accent_bg_color", "#3584e4", "#3584e4");
     let (font, size) = font.rsplit_once(' ').and_then(|(f, s)| Some((f.to_owned(), s.parse::<f32>().ok()?))).unwrap_or((font.clone(), 11.0));
-    Theme {
+    let own = Theme {
+        airy,
         chrome: mix(head, accent, 0.06),
         view,
         text: c("window_fg_color", "#ffffff", "#323232"),
@@ -145,7 +150,11 @@ fn build(defs: &Defs, ini: &str, interface: Option<(String, String, bool)>) -> T
         font,
         // GTK sizes are points at 96 dpi.
         font_size: size * 96.0 / 72.0,
-    }
+    };
+    if !airy { return own; }
+    let c = |s: &str| eval(s, defs, 0).unwrap();
+    // White has to be readable on the accent.
+    Theme { chrome: c("#f3f8fd"), text: c("#24262b"), accent: c("#1c71d8"), border: c("#e3e5e9"), selected: c("#dfeafb"), ..own }
 }
 
 #[cfg(test)]
@@ -156,6 +165,26 @@ mod tests {
     fn settings_are_told_apart() {
         let s = "org.gnome.desktop.interface document-font-name 'Serif 12'\norg.gnome.desktop.interface font-name 'Noto Sans 11'\norg.gnome.desktop.interface gtk-color-scheme ''\norg.gnome.desktop.interface color-scheme 'prefer-dark'\n";
         assert_eq!(["font-name", "color-scheme", "icon-theme"].map(|k| setting(s, k)), [Some("Noto Sans 11".into()), Some("prefer-dark".into()), None]);
+    }
+
+    #[test]
+    fn the_light_look_is_for_those_without_colours() {
+        let hex = |c: Rgba| c.iter().take(3).map(|v| format!("{:02x}", (v * 255.0).round() as u8)).collect::<String>();
+        let all = |defs: &[(&str, &str)], dark: bool| {
+            let t = build(&defs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), "", Some(("i".into(), "f 11".into(), dark)));
+            (t.airy, [t.chrome, t.view, t.text, t.accent, t.accent_text, t.menu, t.border, t.selected].map(hex).join(" "))
+        };
+        assert_eq!(all(&[("other", "#123456")], false), (true, "f3f8fd ffffff 24262b 1c71d8 ffffff ffffff e3e5e9 dfeafb".into()));
+        // As it's always been.
+        assert_eq!(all(&[], true), (false, "30353b 1e1e1e ffffff 3584e4 ffffff 383838 454545 243b55".into()));
+        assert_eq!(all(&[("view_bg_color", "#fffffe")], false), (false, "e0e5eb fffffe 323232 3584e4 ffffff ffffff d5d5d5 c6ddf7".into()));
+        assert_eq!(all(&[("theme_selected_bg_color", "#abcdef")], false).1.rsplit(' ').next(), Some("abcdef"));
+        // Whatever is read can be, on what it's on.
+        let t = build(&Defs::new(), "", None);
+        let light = |c: Rgba| { let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }; 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]) };
+        let on = |a: Rgba, k: f32, b: Rgba| { let m: Rgba = std::array::from_fn(|i| b[i] + (a[i] - b[i]) * k); let (x, y) = (light(m), light(b)); (x.max(y) + 0.05) / (x.min(y) + 0.05) };
+        for b in [t.chrome, t.view, t.selected] { assert!(on(t.text, 1.0, b) > 4.5 && on(t.text, 0.6, b) > 3.0); }
+        assert!(on(t.accent_text, 1.0, t.accent) > 4.5);
     }
 
     #[test]
