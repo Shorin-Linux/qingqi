@@ -59,7 +59,11 @@ pub trait Program {
 /// Wakes the window from any thread.
 #[derive(Clone)]
 pub struct Waker(Arc<OwnedFd>);
-impl Waker { pub fn wake(&self) { let n = 1u64; unsafe { libc::write(self.0.as_raw_fd(), (&raw const n).cast(), 8); } } }
+impl Waker {
+    /// One that wakes nobody, for tests without a window.
+    pub fn idle() -> Self { Waker(Arc::new(std::fs::File::options().write(true).open("/dev/null").expect("/dev/null").into())) }
+    pub fn wake(&self) { let n = 1u64; unsafe { libc::write(self.0.as_raw_fd(), (&raw const n).cast(), 8); } }
+}
 
 type Mimes = Arc<Mutex<Vec<String>>>;
 
@@ -70,7 +74,7 @@ struct Seat {
     keymap: Option<Keymap>, mods: Mods,
     at: (f32, f32), enter: u32, /** Serial of the last press, for a drag. */ press: u32, /** Serial of the last input, for the clipboard. */ serial: u32,
     axis: (f32, f32), wheel: bool, stop: bool,
-    repeat: Option<(u32, Instant)>, rate: (u32, u32),
+    /** The key held down, when it comes again, and whether it has. */ repeat: Option<(u32, Instant, bool)>, rate: (u32, u32),
     composing: bool, pre: String, commit: Option<String>, erase: (u32, u32),
     selection: Option<wl_data_offer::WlDataOffer>, drag: Option<(wl_data_offer::WlDataOffer, u32)>,
 }
@@ -194,7 +198,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, u32> for Window {
                 if state == WEnum::Value(wl_keyboard::KeyState::Released) { if t.repeat.is_some_and(|r| r.0 == key) { t.repeat = None; } return; }
                 let m = t.mods;
                 let Some(k) = &mut t.keymap else { return };
-                if t.rate.0 > 0 && k.repeats(key) { t.repeat = Some((key, Instant::now() + Duration::from_millis(t.rate.1.into()))); }
+                if t.rate.0 > 0 && k.repeats(key) { t.repeat = Some((key, Instant::now() + Duration::from_millis(t.rate.1.into()), false)); }
                 if let Some(k) = k.key(key, m) { s.events.push(Event::Key(k)); }
             }
             _ => {}
@@ -319,6 +323,8 @@ impl Window {
     pub fn close(&mut self) { self.closed = true; }
     pub fn waker(&self) -> Waker { self.waker.clone() }
     pub fn mods(&self) -> Mods { self.seats.get(self.active).map(|s| s.2.mods).unwrap_or_default() }
+    /// Whether the last key only comes again because it's held down.
+    pub fn is_repeat(&self) -> bool { self.seats.get(self.active).is_some_and(|s| s.2.repeat.is_some_and(|r| r.2)) }
     pub fn set_title(&self, t: &str) { self.top.set_title(t.into()); }
     /// Sends `Event::Timer`, sooner if something already asked for that.
     pub fn wake_after(&mut self, d: Duration) { let t = Instant::now() + d; self.timer = Some(self.timer.map_or(t, |o| o.min(t))); }
@@ -590,7 +596,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
         let now = Instant::now();
         for i in 0..w.seats.len() {
             let t = &mut w.seats[i].2;
-            if let Some((c, at)) = t.repeat && at <= now && let Some(k) = &mut t.keymap { t.repeat = Some((c, now + Duration::from_millis(1000 / t.rate.0.max(1) as u64))); if let Some(k) = k.key(c, t.mods) { w.events.push(Event::Key(k)); } }
+            if let Some((c, at, _)) = t.repeat && at <= now && let Some(k) = &mut t.keymap { t.repeat = Some((c, now + Duration::from_millis(1000 / t.rate.0.max(1) as u64), true)); if let Some(k) = k.key(c, t.mods) { w.events.push(Event::Key(k)); } }
         }
         if w.timer.is_some_and(|t| t <= now) { w.timer = None; w.events.push(Event::Timer); }
         while let Ok(x) = w.inbox.try_recv() { w.events.push(x); }

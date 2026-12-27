@@ -72,9 +72,10 @@ pub struct Glyph { pub face: u16, pub id: u32, pub x: f32, pub y: f32, /** Byte 
 pub struct Drawn { pub w: u32, pub h: u32, pub left: i32, pub top: i32, pub color: bool, pub scale: f32, pub data: Vec<u8> }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Style { /** 26.6 pixels. */ pub size: i32, pub bold: bool }
+pub struct Style { /** 26.6 pixels. */ pub size: i32, pub bold: bool, /** In the user's fixed-width font, which has no bold here. */ pub mono: bool }
+impl Style { fn face(self) -> usize { if self.mono { 2 } else { self.bold as usize } } }
 
-pub struct Fonts { lib: P, buffer: P, family: CString, faces: Vec<Face>, main: [Option<u16>; 2], /** Which face has a character the main one lacks. */ other: HashMap<(char, bool), u16> }
+pub struct Fonts { lib: P, buffer: P, family: CString, faces: Vec<Face>, /** Plain, bold and fixed-width, by `Style::face`. */ main: [Option<u16>; 3], /** Which face has a character the main one lacks. */ other: HashMap<(char, usize), u16> }
 
 /// Reads the font settings, which takes a while and can happen beside other work.
 pub fn prepare() { unsafe { FcInit(); } }
@@ -83,15 +84,15 @@ impl Fonts {
     pub fn new(family: &str) -> Self {
         let mut lib = null_mut();
         // SAFETY: plain constructors; the results live as long as the program.
-        unsafe { assert_eq!(FT_Init_FreeType(&mut lib), 0); Fonts { lib, buffer: hb_buffer_create(), family: CString::new(family).unwrap_or_default(), faces: vec![], main: [None; 2], other: HashMap::new() } }
+        unsafe { assert_eq!(FT_Init_FreeType(&mut lib), 0); Fonts { lib, buffer: hb_buffer_create(), family: CString::new(family).unwrap_or_default(), faces: vec![], main: [None; 3], other: HashMap::new() } }
     }
 
-    fn find(&mut self, bold: bool, c: Option<char>) -> Option<u16> {
+    fn find(&mut self, kind: usize, c: Option<char>) -> Option<u16> {
         // SAFETY: every pattern made here is destroyed here, and the strings are copied out first.
         let (file, index, hint) = unsafe {
             let p = FcPatternCreate();
-            FcPatternAddString(p, c"family".as_ptr(), self.family.as_ptr());
-            FcPatternAddInteger(p, c"weight".as_ptr(), if bold { 200 } else { 80 });
+            FcPatternAddString(p, c"family".as_ptr(), if kind == 2 { c"monospace".as_ptr() } else { self.family.as_ptr() });
+            FcPatternAddInteger(p, c"weight".as_ptr(), if kind == 1 { 200 } else { 80 });
             if let Some(c) = c { let s = FcCharSetCreate(); FcCharSetAddChar(s, c as u32); FcPatternAddCharSet(p, c"charset".as_ptr(), s); FcCharSetDestroy(s); }
             FcConfigSubstitute(null_mut(), p, 0);
             FcDefaultSubstitute(p);
@@ -121,22 +122,22 @@ impl Fonts {
         Some(self.faces.len() as u16 - 1)
     }
 
-    fn main(&mut self, bold: bool) -> Option<u16> {
-        if self.main[bold as usize].is_none() { self.main[bold as usize] = self.find(bold, None); }
-        self.main[bold as usize]
+    fn main(&mut self, kind: usize) -> Option<u16> {
+        if self.main[kind].is_none() { self.main[kind] = self.find(kind, None); }
+        self.main[kind]
     }
 
     fn has(&self, f: u16, c: char) -> bool { unsafe { FT_Get_Char_Index(self.faces[f as usize].ft, c as _) != 0 } }
 
-    fn face_of(&mut self, c: char, bold: bool, last: u16) -> u16 {
-        let Some(main) = self.main(bold) else { return 0 };
+    fn face_of(&mut self, c: char, kind: usize, last: u16) -> u16 {
+        let Some(main) = self.main(kind) else { return 0 };
         // Marks, joiners and spaces stay with what they follow.
         if c == ' ' || c == '\u{200d}' || ('\u{fe00}'..='\u{fe0f}').contains(&c) { return last; }
         if self.has(main, c) { return main; }
         if self.has(last, c) { return last; }
-        if let Some(f) = self.other.get(&(c, bold)) { return *f; }
-        let f = self.find(bold, Some(c)).unwrap_or(main);
-        if self.other.len() < 4096 { self.other.insert((c, bold), f); }
+        if let Some(f) = self.other.get(&(c, kind)) { return *f; }
+        let f = self.find(kind, Some(c)).unwrap_or(main);
+        if self.other.len() < 4096 { self.other.insert((c, kind), f); }
         f
     }
 
@@ -157,7 +158,7 @@ impl Fonts {
 
     /// Distance from the top of a line to its baseline, and the line's height, in pixels.
     pub fn line(&mut self, s: Style) -> (f32, f32) {
-        let Some(f) = self.main(s.bold) else { return (0.0, 0.0) };
+        let Some(f) = self.main(s.face()) else { return (0.0, 0.0) };
         let r = unsafe { &*self.faces[f as usize].ft };
         let k = s.size as f32 / 64.0 / r.upem.max(1) as f32;
         (r.ascender as f32 * k, (r.ascender as f32 - r.descender as f32) * k)
@@ -165,11 +166,11 @@ impl Fonts {
 
     /// Places one line's glyphs. Returns its width.
     pub fn shape(&mut self, text: &str, s: Style, out: &mut Vec<Glyph>) -> f32 {
-        let Some(mut last) = self.main(s.bold) else { return 0.0 };
+        let Some(mut last) = self.main(s.face()) else { return 0.0 };
         let (mut x, mut from) = (0.0, 0);
         let mut chars = text.char_indices().peekable();
         while let Some((i, c)) = chars.next() {
-            let f = self.face_of(c, s.bold, last);
+            let f = self.face_of(c, s.face(), last);
             if f != last { x = self.run(text, from, i, last, s, x, out); (from, last) = (i, f); }
             if chars.peek().is_none() { x = self.run(text, from, text.len(), last, s, x, out); }
         }

@@ -13,7 +13,7 @@ pub type Color = [u8; 4];
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Cut { /** Runs past its box. */ No, End, Middle, /** Up to this many lines. */ Wrap(usize) }
 #[derive(Clone)]
-pub struct Text { pub text: String, pub size: f32, pub bold: bool, pub color: Color, pub cut: Cut, pub center: bool, /** Points per line, or 0 for the font's own. */ pub line: f32 }
+pub struct Text { pub text: String, pub size: f32, pub bold: bool, pub mono: bool, pub color: Color, pub cut: Cut, pub center: bool, /** Points per line, or 0 for the font's own. */ pub line: f32 }
 
 /// A text field's contents, and where they ended up.
 #[derive(Clone)]
@@ -39,7 +39,7 @@ pub fn el<S>() -> El<S> {
 }
 pub fn col<S>() -> El<S> { el() }
 pub fn row<S>() -> El<S> { El { row: true, ..el() } }
-pub fn text<S>(t: impl Into<String>, size: f32, color: Color) -> El<S> { El { text: Some(Text { text: t.into(), size, bold: false, color, cut: Cut::No, center: false, line: 0.0 }), ..el() } }
+pub fn text<S>(t: impl Into<String>, size: f32, color: Color) -> El<S> { El { text: Some(Text { text: t.into(), size, bold: false, mono: false, color, cut: Cut::No, center: false, line: 0.0 }), ..el() } }
 
 pub fn picture<S>(p: Option<Rc<Pixels>>, size: f32, tint: Color) -> El<S> { El { pic: p.map(|p| (p, tint)), ..el() }.size(size, size) }
 pub fn field<S>(e: &TextEdit, hint: &str, size: f32, color: Color, dim: Color, select: Color) -> El<S> {
@@ -96,6 +96,8 @@ impl<S> El<S> {
     pub fn radius(mut self, v: f32) -> Self { self.radius = v; self }
     pub fn scroll(mut self, at: f32) -> Self { self.scroll = Some(at); self }
     pub fn bold(mut self) -> Self { if let Some(t) = &mut self.text { t.bold = true; } self }
+    /// In the user's fixed-width font.
+    pub fn mono(mut self) -> Self { if let Some(t) = &mut self.text { t.mono = true; } self }
     pub fn cut(mut self, c: Cut) -> Self { if let Some(t) = &mut self.text { t.cut = c; } self }
     pub fn text_center(mut self) -> Self { if let Some(t) = &mut self.text { t.center = true; } self }
 
@@ -119,7 +121,7 @@ impl<S> El<S> {
         let (pw, ph) = (self.pad[0] + self.pad[2], self.pad[1] + self.pad[3]);
         let inner = (if w.is_nan() { room } else { w } - pw).max(0.0);
         let (nw, nh) = if let Some(f) = &self.field {
-            (inner, p.fonts.line(Style { size: (f.size * k * 64.0) as i32, bold: false }).1 / k)
+            (inner, p.fonts.line(Style { size: (f.size * k * 64.0) as i32, bold: false, mono: false }).1 / k)
         } else if let Some(t) = &self.text {
             let st = style(t, k);
             let lines = fitted(p, &t.text, st, inner * k, t.cut);
@@ -150,7 +152,7 @@ impl<S> El<S> {
     pub fn layout(&mut self, p: &mut Painter, k: f32, r: Rect) {
         self.rect = r;
         if let Some(f) = &mut self.field {
-            let st = Style { size: (f.size * k * 64.0) as i32, bold: false };
+            let st = Style { size: (f.size * k * 64.0) as i32, bold: false, mono: false };
             let l = p.line(&f.text, st);
             f.stops = starts(&l, f.text.len()).map(|s| (s.0, s.1 / k)).collect();
             let x = place(&f.stops, f.sel.1);
@@ -220,7 +222,7 @@ impl<S> El<S> {
         }
         if let Some((i, tint)) = &self.pic { p.picture(i, r, *tint); }
         if let Some(f) = &self.field {
-            let st = Style { size: (f.size * k * 64.0) as i32, bold: false };
+            let st = Style { size: (f.size * k * 64.0) as i32, bold: false, mono: false };
             let up = p.fonts.line(st).0;
             p.clip = [c[0].max(r[0]), c[1], c[2].min(r[0] + r[2] + k), c[3]];
             let at = |b: usize| r[0] + (place(&f.stops, b) - f.shift) * k;
@@ -243,7 +245,7 @@ impl<S> El<S> {
 }
 
 fn place(stops: &[(usize, f32)], b: usize) -> f32 { stops.iter().filter(|s| s.0 >= b).map(|s| s.1).fold(f32::MAX, f32::min).min(stops.last().map_or(0.0, |s| s.1)) }
-fn style(t: &Text, k: f32) -> Style { Style { size: (t.size * k * 64.0) as i32, bold: t.bold } }
+fn style(t: &Text, k: f32) -> Style { Style { size: (t.size * k * 64.0) as i32, bold: t.bold, mono: t.mono } }
 
 /// `fit`, shaped, and kept for as long as every frame asks for it.
 fn fitted(p: &mut Painter, s: &str, st: Style, room: f32, cut: Cut) -> Rc<[Rc<Line>]> {
@@ -312,7 +314,7 @@ mod tests {
     #[test]
     fn long_names_are_cut_where_asked() {
         let mut p = Painter::new("sans-serif");
-        let st = Style { size: 14 * 64, bold: false };
+        let st = Style { size: 14 * 64, bold: false, mono: false };
         let s = "一个特别长的文件名 with words 报告最终版.txt";
         let m = fit(&mut p, s, st, 150.0, Cut::Middle);
         assert!(m[0].starts_with("一个") && m[0].contains('…') && m[0].ends_with(".txt"), "{m:?}");

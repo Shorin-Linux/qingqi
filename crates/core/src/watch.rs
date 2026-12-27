@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 
+#[derive(Clone)]
 pub struct Watcher(Option<Arc<OwnedFd>>);
 
 impl Watcher {

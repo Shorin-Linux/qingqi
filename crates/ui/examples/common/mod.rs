@@ -9,7 +9,7 @@ pub fn frame(p: &mut Painter, w: f32, h: f32, k: f32, off: f32) {
     p.rect([0.0, 0.0, w, h], 0.0, [50, 37, 43, 255]);
     p.rect([188.0 * k, 54.0 * k, w - 196.0 * k, h - 84.0 * k], 14.0 * k, [32, 26, 28, 255]);
     p.rect([194.0 * k, 8.0 * k, w - 240.0 * k, 38.0 * k], 12.0 * k, [255, 255, 255, 25]);
-    let (s, b) = (Style { size: (14.7 * k * 64.0) as i32, bold: false }, Style { size: (14.7 * k * 64.0) as i32, bold: true });
+    let (s, b) = (Style { size: (14.7 * k * 64.0) as i32, bold: false, mono: false }, Style { size: (14.7 * k * 64.0) as i32, bold: true, mono: false });
     for (i, t) in ["位置", "Desktop", "回收站", "文档 Documents", "图片"].iter().enumerate() { let st = if i == 0 { b } else { s }; let l = p.line(t, st); p.text(&l, st, 14.0 * k, (80.0 + i as f32 * 36.0) * k, [235, 220, 226, 255]); }
     p.clip = [188.0 * k, 54.0 * k, w - 8.0 * k, h - 30.0 * k];
     for i in 0..60 {

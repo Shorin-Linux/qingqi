@@ -23,7 +23,7 @@ impl Program for T {
     }
     fn draw(&mut self, p: &mut Painter, w: &mut Window, s: (f32, f32), k: f32) {
         common::frame(p, s.0, s.1, k, self.off * k);
-        let st = bowu_ui::font::Style { size: (15.0 * k * 64.0) as i32, bold: false };
+        let st = bowu_ui::font::Style { size: (15.0 * k * 64.0) as i32, bold: false, mono: false };
         let l = p.line(&self.edit.shown().0, st);
         p.text(&l, st, 210.0 * k, 32.0 * k, [255; 4]);
         w.set_ime(Some([210.0 + l.width / k, 16.0, 1.0, 20.0]));
