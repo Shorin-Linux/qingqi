@@ -449,7 +449,7 @@ impl Window {
         let new = changed(&self.shown, p, size);
         self.shown.0.clone_from(&p.quads);
         (self.shown.1, self.shown.2) = (p.epoch, size);
-        for b in &mut self.buffers { b.old = union(b.old, new); }
+        for b in &mut self.buffers { b.old = owed(b.old, new, b.size, size); }
         if let Some(r) = &self.coming && let Ok(g) = r.try_recv() {
             self.coming = None;
             match g { Ok(g) => self.gpu = Some(g), Err(e) => { eprintln!("bowu: 不用显卡：{e}"); self.no_gpu = true; } }
@@ -519,6 +519,9 @@ fn shm(g: &GlobalList, q: &QueueHandle<Window>, size: (u32, u32)) -> Option<(wl_
 /// Draws one part of the frame into such pixels, which nobody may be reading.
 fn paint(fd: &OwnedFd, size: (u32, u32), p: &Painter, part: [i32; 4]) -> bool {
     let len = size.0 as usize * size.1 as usize * 4;
+    // Never past the end of a row, whatever is asked for.
+    let part = [part[0].max(0), part[1].max(0), part[2].min(size.0 as i32), part[3].min(size.1 as i32)];
+    if part[0] >= part[2] || part[1] >= part[3] { return true; }
     // SAFETY: the file is `len` bytes.
     unsafe {
         let at = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), 0);
@@ -531,6 +534,10 @@ fn paint(fd: &OwnedFd, size: (u32, u32), p: &Painter, part: [i32; 4]) -> bool {
     }
     true
 }
+
+/// What a buffer lacks after a frame that changed `new` in a window of `now`. One of another size, which the compositor
+/// still had when the window's changed, lacks all of it: the frames since then were laid out differently.
+fn owed(old: [i32; 4], new: [i32; 4], own: (u32, u32), now: (u32, u32)) -> [i32; 4] { if own == now { union(old, new) } else { [0, 0, own.0 as i32, own.1 as i32] } }
 
 /// The smallest area with both in it.
 fn union(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
@@ -626,6 +633,32 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
 mod tests {
     use super::*;
     use crate::paint::Kind;
+
+    #[test]
+    fn buffers_from_before_a_resize() {
+        let (small, large) = ((1000, 740), (1265, 740));
+        let mut old = owed([0; 4], [0, 0, 10, 10], small, small);
+        assert_eq!(old, [0, 0, 10, 10]);
+        // The window grows, something moves, and it shrinks again, all while the compositor has the buffer.
+        old = owed(old, [0, 0, 1265, 740], small, large);
+        old = owed(old, [1200, 5, 1265, 9], small, large);
+        old = owed(old, [0, 0, 1000, 740], small, small);
+        assert_eq!(old, [0, 0, 1000, 740]);
+        assert_eq!(owed([0; 4], [0, 0, 5, 5], large, small), [0, 0, 1265, 740]);
+    }
+
+    #[test]
+    fn paints_only_inside() {
+        // SAFETY: a new file of our own.
+        let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"test".as_ptr(), 0)) };
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 100 * 50 * 4) }, 0);
+        let mut p = Painter::new("Sans");
+        p.quads = vec![Quad { rect: [0.0, 0.0, 300.0, 300.0], clip: [0.0, 0.0, 300.0, 300.0], uv: [0.0; 4], color: [255; 4], radius: 0.0, line: 0.0, kind: Kind::Rect, apart: 0 }];
+        for part in [[0, 0, 126, 50], [0, 0, 100, 90], [-5, -5, 200, 200], [120, 0, 126, 50], [50, 20, 10, 10]] { assert!(paint(&fd, (100, 50), &p, part), "{part:?}"); }
+        let mut b = vec![0; 100 * 50 * 4];
+        std::io::Read::read_exact(&mut std::fs::File::from(fd), &mut b).unwrap();
+        assert!(b.iter().all(|b| *b == 255));
+    }
 
     #[test]
     fn only_what_changed_is_drawn_again() {

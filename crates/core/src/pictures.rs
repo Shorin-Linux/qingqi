@@ -19,6 +19,16 @@ const FAR: u32 = 6;
 /// One nobody wants any more may still finish in this time, which is quicker than a new helper.
 const GRACE: Duration = Duration::from_millis(300);
 
+/// The most a helper may send at once, and the most pixels to a side of a picture.
+const MOST: usize = 64 << 20;
+const SIDE: u32 = 16384;
+/// No more pixels than can be sent, and than makes sense.
+pub fn cut([w, h]: [u32; 2]) -> [u32; 2] {
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    let k = (16e6 / (w * h)).sqrt().min(8000.0 / w).min(8000.0 / h).min(1.0);
+    [w, h].map(|v| if k < 1.0 { (v * k).floor().max(1.0) as u32 } else { v as u32 })
+}
+
 pub type P = *mut c_void;
 /// Width, height, the file's own size and the pixels.
 pub type Drawn = (u32, u32, (u32, u32), Vec<u8>);
@@ -48,7 +58,7 @@ impl Pictures {
                 let (mut to, mut from) = (c.stdin.take().unwrap(), BufReader::new(Timed::new(c.stdout.take().unwrap())));
                 while let Some(w) = next.take() {
                     from.get_mut().start(limit * if bowu_core::remote::is_remote(&w.file) { FAR } else { 1 }, w.stop.clone());
-                    let r = writeln!(to, "{} {} {} {}", w.px, w.high, w.mask as u8, hex(&w.file)).and_then(|()| answer(&mut from));
+                    let r = writeln!(to, "{} {} {} {}", w.px, w.high, w.mask as u8, hex(&w.file)).and_then(|()| answer(&mut from, w.mask));
                     let alive = r.is_ok();
                     let (pw, ph, full, data) = r.unwrap_or_default();
                     done(Got { id: w.id, w: pw, h: ph, mask: w.mask, full, data });
@@ -91,12 +101,19 @@ impl Read for Timed {
 pub fn hex(p: &Path) -> String { p.as_os_str().as_bytes().iter().map(|b| format!("{b:02x}")).collect() }
 pub fn unhex(s: &str) -> PathBuf { std::ffi::OsString::from_vec((0..s.len() / 2).filter_map(|i| u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()).collect()).into() }
 
-/// What a helper sent back: a header and the pixels.
-pub fn answer(from: &mut impl Read) -> std::io::Result<Drawn> {
+/// A picture a helper sent back, or an empty one if it couldn't be made. One that isn't what it says is an error.
+pub fn answer(from: &mut impl Read, mask: bool) -> std::io::Result<Drawn> {
+    let d = reply(from)?;
+    if d.3.is_empty() { return Ok((0, 0, d.2, vec![])); }
+    let size = (d.0 as usize).checked_mul(d.1 as usize).and_then(|n| n.checked_mul(if mask { 1 } else { 4 }));
+    if size == Some(d.3.len()) && d.0.max(d.1) <= SIDE { Ok(d) } else { Err(std::io::ErrorKind::InvalidData.into()) }
+}
+/// A header and whatever belongs to it.
+pub fn reply(from: &mut impl Read) -> std::io::Result<Drawn> {
     let mut h = [0; 20];
     from.read_exact(&mut h)?;
     let n = |i: usize| u32::from_ne_bytes(h[i * 4..][..4].try_into().unwrap());
-    if n(2) > 64 << 20 { return Err(std::io::ErrorKind::InvalidData.into()); }
+    if n(2) as usize > MOST { return Err(std::io::ErrorKind::InvalidData.into()); }
     let mut d = vec![0; n(2) as usize];
     from.read_exact(&mut d)?;
     Ok((n(0), n(1), (n(3), n(4)), d))
@@ -114,6 +131,7 @@ pub fn confine() {
 /// The helper's side.
 pub fn serve() {
     confine();
+    crate::shut::shut_in(crate::shut::Needs::Programs);
     let mut out = std::io::stdout().lock();
     for l in std::io::stdin().lock().lines().map_while(Result::ok) {
         let mut w = l.split(' ');
@@ -235,5 +253,20 @@ pub unsafe fn bytes(p: &Lib, t: P) -> Option<(u32, u32, Vec<u8>)> {
             }
         }
         Some((w as u32, h as u32, out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_are_checked() {
+        let of = |w: u32, h: u32, len: u32, sent: usize, mask| { let mut b: Vec<u8> = [w, h, len, 0, 0].iter().flat_map(|v| v.to_ne_bytes()).collect(); b.resize(20 + sent, 7); answer(&mut &b[..], mask).map(|d| (d.0, d.1, d.3.len())).ok() };
+        assert_eq!([of(2, 3, 24, 24, false), of(2, 3, 6, 6, true), of(0, 0, 0, 0, false), of(5, 5, 0, 0, false)], [Some((2, 3, 24)), Some((2, 3, 6)), Some((0, 0, 0)), Some((0, 0, 0))]);
+        // Too little, too much, the other kind, cut off, no sides, and numbers that only fit once they've wrapped around.
+        assert_eq!([of(2, 3, 20, 20, false), of(2, 3, 28, 28, false), of(2, 3, 6, 6, false), of(2, 3, 24, 9, false), of(0, 9, 4, 4, false), of(1 << 16, 1 << 16, 4, 4, true), of(1 << 31, 1 << 31, 0x100, 0x100, false), of(1 << 20, 1, 4 << 20, 4 << 20, false), of(1, 1, u32::MAX, 9, false)], [None; 9]);
+        let [w, h] = cut([6016 * 2, 3384 * 2]);
+        assert!(w as usize * h as usize * 4 <= MOST && w > 5000);
     }
 }

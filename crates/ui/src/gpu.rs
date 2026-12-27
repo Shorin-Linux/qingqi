@@ -12,7 +12,7 @@ type R<T> = Result<T, String>;
 fn e(w: &'static str) -> impl Fn(vk::Result) -> String { move |r| format!("{w}: {r}") }
 
 /// A picture of its own, which one it is, and what binds it.
-struct Own { id: u32, w: u32, h: u32, solid: bool, texture: Texture, set: vk::DescriptorSet }
+struct Own { id: u32, w: u32, h: u32, solid: bool, texture: Texture, pool: vk::DescriptorPool, set: vk::DescriptorSet }
 
 struct Texture { age: u32, image: vk::Image, view: vk::ImageView, memory: vk::DeviceMemory, at: *mut u8, pitch: usize }
 
@@ -21,6 +21,8 @@ pub struct Gpu {
     lib: *mut c_void,
     instance: ash::Instance,
     card: vk::PhysicalDevice,
+    /// The most pixels to a side of a texture.
+    side: u32,
     device: ash::Device,
     queue: vk::Queue,
     surfaces: surface::Instance,
@@ -96,17 +98,15 @@ impl Gpu {
             let smooth = device.create_sampler(&vk::SamplerCreateInfo::default().mag_filter(vk::Filter::LINEAR).min_filter(vk::Filter::LINEAR).address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE).address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE), None).map_err(e("sampler"))?;
             let bind = [0, 1].map(|b| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT));
             let sets = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bind), None).map_err(e("sets"))?;
-            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 2 * (1 + APART) }];
-            let set_pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET).max_sets(1 + APART).pool_sizes(&sizes), None).map_err(e("set pool"))?;
+            let (set_pool, set) = descriptors(&device, sets)?;
             let layouts = [sets];
-            let set = device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(set_pool).set_layouts(&layouts)).map_err(e("set"))?[0];
             let push = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::VERTEX, offset: 0, size: 8 }];
             let layout = device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push), None).map_err(e("layout"))?;
             let pipeline = pipeline(&device, layout)?;
             // The first frame makes the swapchain. From then on, the compositor may take a buffer of the CPU's for an error,
             // and those keep coming while this runs on its own thread.
             Ok(Gpu {
-                _entry: entry, lib: h, instance, card, queue, surfaces, surface, swap, chain: vk::SwapchainKHR::null(), views: vec![], images: vec![], drawn: vec![],
+                _entry: entry, lib: h, side: instance.get_physical_device_properties(card).limits.max_image_dimension2_d, instance, card, queue, surfaces, surface, swap, chain: vk::SwapchainKHR::null(), views: vec![], images: vec![], drawn: vec![],
                 ready: device.create_semaphore(&Default::default(), None).map_err(e("semaphore"))?, fence: device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(e("fence"))?,
                 pool, cmd, sets, set_pool, set, sampler, smooth, layout, pipeline, buffer: (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut(), 0), textures: vec![], apart: vec![], fresh: vec![], size: (0, 0), device,
             })
@@ -154,26 +154,26 @@ impl Gpu {
             self.fresh.clear();
         }
     }
-    unsafe fn drop_own(&self, o: Own) { unsafe { self.device.free_descriptor_sets(self.set_pool, &[o.set]).ok(); self.drop_texture(o.texture); } }
+    unsafe fn drop_own(&self, o: Own) { unsafe { self.device.destroy_descriptor_pool(o.pool, None); self.drop_texture(o.texture); } }
 
     /// Has what these pictures show in textures of their own. The card has to be done with the last frame.
     unsafe fn load(&mut self, all: &[std::rc::Rc<Pixels>]) -> R<()> {
         unsafe {
-            for p in all.iter().take(APART as usize) {
+            // The CPU can still draw those.
+            if all.iter().any(|p| p.w.max(p.h) > self.side) { return Err("a picture is too large".into()); }
+            for p in all {
                 let solid = p.apart.is_some_and(|a| a.solid);
                 if self.apart.iter().any(|o| o.id == p.id) { continue; }
                 // The next frame of a film takes the place of the last one.
                 let i = match self.apart.iter().position(|o| (o.w, o.h, o.solid) == (p.w, p.h, solid) && !all.iter().any(|p| p.id == o.id)) {
                     Some(i) => i,
                     None => {
-                        while self.apart.len() >= APART as usize { let Some(i) = self.apart.iter().position(|o| !all.iter().any(|p| p.id == o.id)) else { return Ok(()) }; let o = self.apart.remove(i); self.drop_own(o); }
                         let texture = self.texture((p.w, p.h), 4, 0, solid)?;
                         self.fresh.push(texture.image);
-                        let layouts = [self.sets];
-                        let set = match self.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.set_pool).set_layouts(&layouts)) { Ok(s) => s[0], Err(x) => { self.drop_texture(texture); return Err(e("set")(x)); } };
+                        let (pool, set) = match descriptors(&self.device, self.sets) { Ok(s) => s, Err(x) => { self.drop_texture(texture); return Err(x); } };
                         self.bind(set, 0, self.textures[0].view, self.sampler);
                         self.bind(set, 1, texture.view, self.smooth);
-                        self.apart.push(Own { id: 0, w: p.w, h: p.h, solid, texture, set });
+                        self.apart.push(Own { id: 0, w: p.w, h: p.h, solid, texture, pool, set });
                         self.apart.len() - 1
                     }
                 };
@@ -280,8 +280,14 @@ impl Gpu {
     }
 }
 
-/// How many pictures can have a texture of their own at once.
-const APART: u32 = 12;
+/// Room for the two textures a picture is drawn with. Each has its own, so there can be any number of them.
+unsafe fn descriptors(d: &ash::Device, layout: vk::DescriptorSetLayout) -> R<(vk::DescriptorPool, vk::DescriptorSet)> {
+    unsafe {
+        let (sizes, layouts) = ([vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 2 }], [layout]);
+        let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(e("set pool"))?;
+        match d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)) { Ok(s) => Ok((pool, s[0])), Err(x) => { d.destroy_descriptor_pool(pool, None); Err(e("set")(x)) } }
+    }
+}
 const WHOLE: vk::ImageSubresourceRange = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
 
 unsafe fn pipeline(d: &ash::Device, layout: vk::PipelineLayout) -> R<vk::Pipeline> {
