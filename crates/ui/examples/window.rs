@@ -87,8 +87,7 @@ fn main() {
     let mut gpu = None;
     if !cpu {
         let t = Instant::now();
-        let size = px(&s);
-        gpu = match std::thread::spawn(move || unsafe { Gpu::new(d as _, w as _, size) }).join().unwrap() { Ok(g) => Some(g), Err(x) => { println!("gpu: {x}"); return; } };
+        gpu = match std::thread::spawn(move || unsafe { Gpu::new(d as _, w as _) }).join().unwrap() { Ok(g) => Some(g), Err(x) => { println!("gpu: {x}"); return; } };
         println!("gpu ready in {:.1?}", t.elapsed());
         common::mem("gpu ready");
     }

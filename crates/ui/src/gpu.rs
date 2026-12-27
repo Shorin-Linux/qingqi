@@ -6,10 +6,13 @@ use std::ffi::{CStr, CString, c_void};
 use ash::khr::{surface, swapchain, wayland_surface};
 use ash::vk;
 
-use crate::paint::{Atlas, Painter, Quad};
+use crate::paint::{Painter, Pixels, Quad};
 
 type R<T> = Result<T, String>;
 fn e(w: &'static str) -> impl Fn(vk::Result) -> String { move |r| format!("{w}: {r}") }
+
+/// A picture of its own, which one it is, and what binds it.
+struct Own { id: u32, w: u32, h: u32, solid: bool, texture: Texture, set: vk::DescriptorSet }
 
 struct Texture { age: u32, image: vk::Image, view: vk::ImageView, memory: vk::DeviceMemory, at: *mut u8, pitch: usize }
 
@@ -36,11 +39,15 @@ pub struct Gpu {
     set_pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     sampler: vk::Sampler,
+    /// For pictures that aren't shown at their own size.
+    smooth: vk::Sampler,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     buffer: (vk::Buffer, vk::DeviceMemory, *mut u8, usize),
     textures: Vec<Texture>,
-    fresh: bool,
+    apart: Vec<Own>,
+    /// Those the card hasn't seen yet.
+    fresh: Vec<vk::Image>,
     pub size: (u32, u32),
 }
 // SAFETY: made on one thread, then used on another, never on both at once.
@@ -58,7 +65,7 @@ impl Gpu {
     /// `display` and `surface` are libwayland's own pointers, and must outlive this.
     /// # Safety
     /// Both have to be live, and nothing else may attach buffers to the surface while this presents.
-    pub unsafe fn new(display: *mut c_void, wl_surface: *mut c_void, size: (u32, u32)) -> R<Self> {
+    pub unsafe fn new(display: *mut c_void, wl_surface: *mut c_void) -> R<Self> {
         unsafe {
             let lib = driver().ok_or("no driver")?;
             let h = libc::dlopen(lib.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
@@ -86,22 +93,23 @@ impl Gpu {
             let pool = device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(e("pool"))?;
             let cmd = device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(e("commands"))?[0];
             let sampler = device.create_sampler(&vk::SamplerCreateInfo::default(), None).map_err(e("sampler"))?;
+            let smooth = device.create_sampler(&vk::SamplerCreateInfo::default().mag_filter(vk::Filter::LINEAR).min_filter(vk::Filter::LINEAR).address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE).address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE), None).map_err(e("sampler"))?;
             let bind = [0, 1].map(|b| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT));
             let sets = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bind), None).map_err(e("sets"))?;
-            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 2 }];
-            let set_pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(e("set pool"))?;
+            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 2 * (1 + APART) }];
+            let set_pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET).max_sets(1 + APART).pool_sizes(&sizes), None).map_err(e("set pool"))?;
             let layouts = [sets];
             let set = device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(set_pool).set_layouts(&layouts)).map_err(e("set"))?[0];
             let push = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::VERTEX, offset: 0, size: 8 }];
             let layout = device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push), None).map_err(e("layout"))?;
             let pipeline = pipeline(&device, layout)?;
-            let mut g = Gpu {
+            // The first frame makes the swapchain. From then on, the compositor may take a buffer of the CPU's for an error,
+            // and those keep coming while this runs on its own thread.
+            Ok(Gpu {
                 _entry: entry, lib: h, instance, card, queue, surfaces, surface, swap, chain: vk::SwapchainKHR::null(), views: vec![], images: vec![], drawn: vec![],
                 ready: device.create_semaphore(&Default::default(), None).map_err(e("semaphore"))?, fence: device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(e("fence"))?,
-                pool, cmd, sets, set_pool, set, sampler, layout, pipeline, buffer: (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut(), 0), textures: vec![], fresh: true, size, device,
-            };
-            g.resize(size)?;
-            Ok(g)
+                pool, cmd, sets, set_pool, set, sampler, smooth, layout, pipeline, buffer: (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut(), 0), textures: vec![], apart: vec![], fresh: vec![], size: (0, 0), device,
+            })
         }
     }
 
@@ -138,17 +146,61 @@ impl Gpu {
     }
     unsafe fn drop_images(&mut self) { unsafe { for v in self.views.drain(..) { self.device.destroy_image_view(v, None); } for s in self.drawn.drain(..) { self.device.destroy_semaphore(s, None); } } }
 
-    unsafe fn drop_textures(&mut self) { unsafe { let d = &self.device; for t in self.textures.drain(..) { d.destroy_image_view(t.view, None); d.destroy_image(t.image, None); d.free_memory(t.memory, None); } } }
-
-    unsafe fn texture(&self, a: &Atlas) -> R<Texture> {
+    unsafe fn drop_texture(&self, t: Texture) { unsafe { let d = &self.device; d.destroy_image_view(t.view, None); d.destroy_image(t.image, None); d.free_memory(t.memory, None); } }
+    unsafe fn drop_textures(&mut self) {
         unsafe {
-            let format = if a.bytes == 1 { vk::Format::R8_UNORM } else { vk::Format::B8G8R8A8_UNORM };
-            let image = self.device.create_image(&vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(vk::Extent3D { width: a.size, height: a.size, depth: 1 }).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::LINEAR).usage(vk::ImageUsageFlags::SAMPLED).initial_layout(vk::ImageLayout::PREINITIALIZED), None).map_err(e("image"))?;
+            for t in std::mem::take(&mut self.textures) { self.drop_texture(t); }
+            for o in std::mem::take(&mut self.apart) { self.drop_own(o); }
+            self.fresh.clear();
+        }
+    }
+    unsafe fn drop_own(&self, o: Own) { unsafe { self.device.free_descriptor_sets(self.set_pool, &[o.set]).ok(); self.drop_texture(o.texture); } }
+
+    /// Has what these pictures show in textures of their own. The card has to be done with the last frame.
+    unsafe fn load(&mut self, all: &[std::rc::Rc<Pixels>]) -> R<()> {
+        unsafe {
+            for p in all.iter().take(APART as usize) {
+                let solid = p.apart.is_some_and(|a| a.solid);
+                if self.apart.iter().any(|o| o.id == p.id) { continue; }
+                // The next frame of a film takes the place of the last one.
+                let i = match self.apart.iter().position(|o| (o.w, o.h, o.solid) == (p.w, p.h, solid) && !all.iter().any(|p| p.id == o.id)) {
+                    Some(i) => i,
+                    None => {
+                        while self.apart.len() >= APART as usize { let Some(i) = self.apart.iter().position(|o| !all.iter().any(|p| p.id == o.id)) else { return Ok(()) }; let o = self.apart.remove(i); self.drop_own(o); }
+                        let texture = self.texture((p.w, p.h), 4, 0, solid)?;
+                        self.fresh.push(texture.image);
+                        let layouts = [self.sets];
+                        let set = match self.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.set_pool).set_layouts(&layouts)) { Ok(s) => s[0], Err(x) => { self.drop_texture(texture); return Err(e("set")(x)); } };
+                        self.bind(set, 0, self.textures[0].view, self.sampler);
+                        self.bind(set, 1, texture.view, self.smooth);
+                        self.apart.push(Own { id: 0, w: p.w, h: p.h, solid, texture, set });
+                        self.apart.len() - 1
+                    }
+                };
+                self.apart[i].id = p.id;
+                let t = &self.apart[i].texture;
+                for y in 0..p.h as usize { let r = p.row(y); std::ptr::copy_nonoverlapping(r.as_ptr(), t.at.add(y * t.pitch), r.len()); }
+            }
+            let (keep, gone) = std::mem::take(&mut self.apart).into_iter().partition(|o| all.iter().any(|p| p.id == o.id));
+            self.apart = keep;
+            for o in gone { self.drop_own(o); }
+            Ok(())
+        }
+    }
+    unsafe fn bind(&self, set: vk::DescriptorSet, at: u32, view: vk::ImageView, sampler: vk::Sampler) {
+        let info = [vk::DescriptorImageInfo { sampler, image_view: view, image_layout: vk::ImageLayout::GENERAL }];
+        unsafe { self.device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(at).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&info)], &[]); }
+    }
+
+    unsafe fn texture(&self, (w, h): (u32, u32), bytes: usize, age: u32, solid: bool) -> R<Texture> {
+        unsafe {
+            let format = if bytes == 1 { vk::Format::R8_UNORM } else { vk::Format::B8G8R8A8_UNORM };
+            let image = self.device.create_image(&vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(vk::Extent3D { width: w, height: h, depth: 1 }).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::LINEAR).usage(vk::ImageUsageFlags::SAMPLED).initial_layout(vk::ImageLayout::PREINITIALIZED), None).map_err(e("image"))?;
             let (memory, at) = self.memory(self.device.get_image_memory_requirements(image))?;
             self.device.bind_image_memory(image, memory, 0).map_err(e("bind"))?;
             let l = self.device.get_image_subresource_layout(image, vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, array_layer: 0 });
-            let view = self.device.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(WHOLE), None).map_err(e("view"))?;
-            Ok(Texture { age: a.age, image, view, memory, at: at.add(l.offset as usize), pitch: l.row_pitch as usize })
+            let view = self.device.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).components(vk::ComponentMapping { a: if solid { vk::ComponentSwizzle::ONE } else { vk::ComponentSwizzle::IDENTITY }, ..Default::default() }).subresource_range(WHOLE), None).map_err(e("view"))?;
+            Ok(Texture { age, image, view, memory, at: at.add(l.offset as usize), pitch: l.row_pitch as usize })
         }
     }
 
@@ -161,14 +213,10 @@ impl Gpu {
             if self.textures.iter().zip([&p.masks, &p.pictures]).any(|(t, a)| t.age != a.age) {
                 d.device_wait_idle().map_err(e("wait"))?;
                 self.drop_textures();
-                self.fresh = true;
             }
             if self.textures.is_empty() {
-                for a in [&p.masks, &p.pictures] { let t = self.texture(a)?; self.textures.push(t); }
-                for (i, t) in self.textures.iter().enumerate() {
-                    let info = [vk::DescriptorImageInfo { sampler: self.sampler, image_view: t.view, image_layout: vk::ImageLayout::GENERAL }];
-                    d.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&info)], &[]);
-                }
+                for a in [&p.masks, &p.pictures] { let t = self.texture((a.size, a.size), a.bytes, a.age, false)?; self.fresh.push(t.image); self.textures.push(t); }
+                for (i, t) in self.textures.iter().enumerate() { self.bind(self.set, i as u32, t.view, self.sampler); }
                 (p.masks.dirty, p.pictures.dirty) = ((0, p.masks.size), (0, p.pictures.size));
             }
             for (t, a) in self.textures.iter().zip([&mut p.masks, &mut p.pictures]) {
@@ -176,6 +224,7 @@ impl Gpu {
                 for y in a.dirty.0 as usize..a.dirty.1 as usize { std::ptr::copy_nonoverlapping(a.data[y * row..].as_ptr(), t.at.add(y * t.pitch), row); }
                 a.dirty = (a.size, 0);
             }
+            self.load(&p.apart)?;
             let bytes = std::mem::size_of_val(&p.quads[..]);
             if bytes > self.buffer.3 {
                 d.destroy_buffer(self.buffer.0, None);
@@ -193,8 +242,8 @@ impl Gpu {
             let move_to = |image, from, to, a, b| vk::ImageMemoryBarrier::default().image(image).old_layout(from).new_layout(to).src_access_mask(a).dst_access_mask(b).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED).subresource_range(WHOLE);
             let (none, write) = (vk::AccessFlags::empty(), vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
             let out = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
-            if std::mem::take(&mut self.fresh) {
-                let v: Vec<_> = self.textures.iter().map(|t| move_to(t.image, vk::ImageLayout::PREINITIALIZED, vk::ImageLayout::GENERAL, vk::AccessFlags::HOST_WRITE, vk::AccessFlags::SHADER_READ)).collect();
+            if !self.fresh.is_empty() {
+                let v: Vec<_> = self.fresh.drain(..).map(|i| move_to(i, vk::ImageLayout::PREINITIALIZED, vk::ImageLayout::GENERAL, vk::AccessFlags::HOST_WRITE, vk::AccessFlags::SHADER_READ)).collect();
                 d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::HOST, vk::PipelineStageFlags::FRAGMENT_SHADER, Default::default(), &[], &[], &v);
             }
             d.cmd_pipeline_barrier(self.cmd, out, out, Default::default(), &[], &[], &[move_to(self.images[i as usize], vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, none, write)]);
@@ -207,7 +256,20 @@ impl Gpu {
             d.cmd_set_viewport(self.cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: w, height: h, min_depth: 0.0, max_depth: 1.0 }]);
             d.cmd_set_scissor(self.cmd, 0, &[area]);
             d.cmd_push_constants(self.cmd, self.layout, vk::ShaderStageFlags::VERTEX, 0, &[w.to_ne_bytes(), h.to_ne_bytes()].concat());
-            if !p.quads.is_empty() { d.cmd_bind_vertex_buffers(self.cmd, 0, &[self.buffer.0], &[0]); d.cmd_draw(self.cmd, 4, p.quads.len() as u32, 0, 0); }
+            if !p.quads.is_empty() { d.cmd_bind_vertex_buffers(self.cmd, 0, &[self.buffer.0], &[0]); 
+                // Everything up to the next picture of its own goes at once.
+                let (mut from, mut now) = (0, 0);
+                while from < p.quads.len() {
+                    let own = p.quads[from].apart;
+                    let to = p.quads[from..].iter().position(|q| q.apart != own).map_or(p.quads.len(), |n| from + n);
+                    let set = if own == 0 { Some(self.set) } else { self.apart.iter().find(|o| o.id == own).map(|o| o.set) };
+                    if let Some(s) = set {
+                        if now != own { d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[s], &[]); now = own; }
+                        d.cmd_draw(self.cmd, 4, (to - from) as u32, 0, from as u32);
+                    }
+                    from = to;
+                }
+            }
             d.cmd_end_rendering(self.cmd);
             d.cmd_pipeline_barrier(self.cmd, out, vk::PipelineStageFlags::BOTTOM_OF_PIPE, Default::default(), &[], &[], &[move_to(self.images[i as usize], vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, write, none)]);
             d.end_command_buffer(self.cmd).map_err(e("end"))?;
@@ -218,6 +280,8 @@ impl Gpu {
     }
 }
 
+/// How many pictures can have a texture of their own at once.
+const APART: u32 = 12;
 const WHOLE: vk::ImageSubresourceRange = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
 
 unsafe fn pipeline(d: &ash::Device, layout: vk::PipelineLayout) -> R<vk::Pipeline> {
@@ -262,6 +326,7 @@ impl Drop for Gpu {
             d.destroy_descriptor_pool(self.set_pool, None);
             d.destroy_descriptor_set_layout(self.sets, None);
             d.destroy_sampler(self.sampler, None);
+            d.destroy_sampler(self.smooth, None);
             d.destroy_command_pool(self.pool, None);
             d.destroy_semaphore(self.ready, None);
             d.destroy_fence(self.fence, None);

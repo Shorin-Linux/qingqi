@@ -5,6 +5,10 @@ layout(set=0, binding=0) uniform sampler2D masks; layout(set=0, binding=1) unifo
 layout(location=0) out vec4 o;
 float edge(vec4 r, float k) { vec2 h = r.zw / 2.0, d = abs(gl_FragCoord.xy - r.xy - h) - h + k; return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - k; }
 void main() {
+    if (kind == 4) {
+        o = textureLod(pictures, (gl_FragCoord.xy - rect.xy) / rect.zw, 0.0) * color.a;
+        return;
+    }
     if (kind >= 2) {
         ivec2 at = ivec2(uv.xy + clamp((gl_FragCoord.xy - rect.xy) * uv.zw / rect.zw, vec2(0.0), uv.zw - 1.0));
         o = kind == 2 ? color * texelFetch(masks, at, 0).r : texelFetch(pictures, at, 0) * color.a;

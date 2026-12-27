@@ -19,9 +19,9 @@ const FAR: u32 = 6;
 /// One nobody wants any more may still finish in this time, which is quicker than a new helper.
 const GRACE: Duration = Duration::from_millis(300);
 
-type P = *mut c_void;
+pub type P = *mut c_void;
 /// Width, height, the file's own size and the pixels.
-type Drawn = (u32, u32, (u32, u32), Vec<u8>);
+pub type Drawn = (u32, u32, (u32, u32), Vec<u8>);
 
 #[derive(Clone, Debug)]
 pub struct Want { pub id: u32, pub file: PathBuf, /** Room across, and down. */ pub px: u32, pub high: u32, /** Keep only the shape, to colour it like text. */ pub mask: bool, /** Set once nobody wants it any more. */ pub stop: Option<Arc<AtomicBool>> }
@@ -45,11 +45,10 @@ impl Pictures {
                     if let Some(w) = next { done(Got { id: w.id, w: 0, h: 0, mask: w.mask, full: (0, 0), data: vec![] }); }
                     continue;
                 };
-                let (mut to, mut from) = (c.stdin.take().unwrap(), BufReader::new(Timed { from: c.stdout.take().unwrap(), end: Instant::now(), stop: None }));
+                let (mut to, mut from) = (c.stdin.take().unwrap(), BufReader::new(Timed::new(c.stdout.take().unwrap())));
                 while let Some(w) = next.take() {
-                    let hex: String = w.file.as_os_str().as_bytes().iter().map(|b| format!("{b:02x}")).collect();
                     from.get_mut().start(limit * if bowu_core::remote::is_remote(&w.file) { FAR } else { 1 }, w.stop.clone());
-                    let r = writeln!(to, "{} {} {} {hex}", w.px, w.high, w.mask as u8).and_then(|()| answer(&mut from));
+                    let r = writeln!(to, "{} {} {} {}", w.px, w.high, w.mask as u8, hex(&w.file)).and_then(|()| answer(&mut from));
                     let alive = r.is_ok();
                     let (pw, ph, full, data) = r.unwrap_or_default();
                     done(Got { id: w.id, w: pw, h: ph, mask: w.mask, full, data });
@@ -69,8 +68,11 @@ impl Pictures {
 }
 
 /// Reads from the helper, but not for ever.
-struct Timed { from: ChildStdout, end: Instant, stop: Option<(Arc<AtomicBool>, Instant)> }
-impl Timed { fn start(&mut self, limit: Duration, stop: Option<Arc<AtomicBool>>) { let now = Instant::now(); (self.end, self.stop) = (now + limit, stop.map(|s| (s, now + GRACE))); } }
+pub struct Timed { from: ChildStdout, end: Instant, stop: Option<(Arc<AtomicBool>, Instant)> }
+impl Timed {
+    pub fn new(from: ChildStdout) -> Self { Timed { from, end: Instant::now(), stop: None } }
+    pub fn start(&mut self, limit: Duration, stop: Option<Arc<AtomicBool>>) { let now = Instant::now(); (self.end, self.stop) = (now + limit, stop.map(|s| (s, now + GRACE))); }
+}
 impl Read for Timed {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         use std::os::fd::AsRawFd;
@@ -85,7 +87,12 @@ impl Read for Timed {
     }
 }
 
-fn answer(from: &mut impl Read) -> std::io::Result<Drawn> {
+/// A path as it's sent to a helper.
+pub fn hex(p: &Path) -> String { p.as_os_str().as_bytes().iter().map(|b| format!("{b:02x}")).collect() }
+pub fn unhex(s: &str) -> PathBuf { std::ffi::OsString::from_vec((0..s.len() / 2).filter_map(|i| u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()).collect()).into() }
+
+/// What a helper sent back: a header and the pixels.
+pub fn answer(from: &mut impl Read) -> std::io::Result<Drawn> {
     let mut h = [0; 20];
     from.read_exact(&mut h)?;
     let n = |i: usize| u32::from_ne_bytes(h[i * 4..][..4].try_into().unwrap());
@@ -95,39 +102,46 @@ fn answer(from: &mut impl Read) -> std::io::Result<Drawn> {
     Ok((n(0), n(1), (n(3), n(4)), d))
 }
 
+pub fn give(out: &mut impl Write, (w, h, full, d): &Drawn) -> std::io::Result<()> { out.write_all(&[*w, *h, d.len() as u32, full.0, full.1].map(u32::to_ne_bytes).concat())?; out.write_all(d)?; out.flush() }
+
+/// For every helper, before it does anything: it leaves no crash dump, doesn't outlive us, and can't take all the memory.
+pub fn confine() {
+    let most = libc::rlimit { rlim_cur: 4 << 30, rlim_max: 4 << 30 };
+    // SAFETY: only tells the kernel.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0); libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL); libc::setrlimit(libc::RLIMIT_AS, &most); }
+}
+
 /// The helper's side.
 pub fn serve() {
-    // SAFETY: a bad picture shouldn't leave a crash dump of the helper, nor should it outlive us.
-    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0); libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL); }
+    confine();
     let mut out = std::io::stdout().lock();
     for l in std::io::stdin().lock().lines().map_while(Result::ok) {
         let mut w = l.split(' ');
         let (Some(px), Some(high), Some(mask), Some(hex)) = (w.next().and_then(|v| v.parse().ok()), w.next().and_then(|v| v.parse().ok()), w.next(), w.next()) else { return };
-        let file: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(&hex[i * 2..][..2], 16).ok()).collect();
         if px == 0 { for l in [c"librsvg-2.so.2", c"libcairo.so.2"] { Lib::open(l); } }
-        let (w, h, full, d) = if px == 0 { None } else { decode(Path::new(&std::ffi::OsString::from_vec(file)), px, high, mask == "1") }.unwrap_or_default();
-        if out.write_all(&[w, h, d.len() as u32, full.0, full.1].map(u32::to_ne_bytes).concat()).and_then(|()| out.write_all(&d)).and_then(|()| out.flush()).is_err() { return; }
+        if give(&mut out, &if px == 0 { None } else { decode(&unhex(hex), px, high, mask == "1") }.unwrap_or_default()).is_err() { return; }
     }
 }
 
-struct Lib(P);
+pub struct Lib(P);
 impl Lib {
-    fn open(n: &CStr) -> Option<Self> { let h = unsafe { libc::dlopen(n.as_ptr(), libc::RTLD_NOW) }; (!h.is_null()).then_some(Lib(h)) }
+    pub fn open(n: &CStr) -> Option<Self> { let h = unsafe { libc::dlopen(n.as_ptr(), libc::RTLD_NOW) }; (!h.is_null()).then_some(Lib(h)) }
     /// # Safety
     /// `F` has to be the function's real type.
-    unsafe fn get<F: Copy>(&self, n: &CStr) -> Option<F> { let f = unsafe { libc::dlsym(self.0, n.as_ptr()) }; (!f.is_null()).then(|| unsafe { std::mem::transmute_copy(&f) }) }
+    pub unsafe fn get<F: Copy>(&self, n: &CStr) -> Option<F> { let f = unsafe { libc::dlsym(self.0, n.as_ptr()) }; (!f.is_null()).then(|| unsafe { std::mem::transmute_copy(&f) }) }
 }
 macro_rules! call { ($l:expr, $n:literal, ($($t:ty),*) $(-> $r:ty)?, $($a:expr),*) => { ($l.get::<unsafe extern "C" fn($($t),*) $(-> $r)?>($n)?)($($a),*) } }
+pub(crate) use call;
 
 /// Premultiplied BGRA, or coverage for a mask, at most `px` wide and `high` high.
 fn decode(f: &Path, px: u32, high: u32, mask: bool) -> Option<Drawn> {
     let path = CString::new(f.as_os_str().as_bytes()).ok()?;
     let svg = f.as_os_str().as_bytes().starts_with(b"own:") || f.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
-    let (w, h, full, d) = if svg { drawn(&path, px.min(high)) } else { None }.or_else(|| read(&path, px, high))?;
+    let (w, h, full, d) = if svg { drawn(&path, px, high) } else { None }.or_else(|| read(&path, px, high))?;
     Some((w, h, full, if mask { d.chunks_exact(4).map(|p| p[3]).collect() } else { d }))
 }
 
-fn drawn(path: &CStr, px: u32) -> Option<Drawn> {
+fn drawn(path: &CStr, px: u32, high: u32) -> Option<Drawn> {
     let (r, c, g) = (Lib::open(c"librsvg-2.so.2")?, Lib::open(c"libcairo.so.2")?, Lib::open(c"libgobject-2.0.so.0")?);
     // SAFETY: the types are those in librsvg's and cairo's headers, and results are checked before use.
     unsafe {
@@ -140,22 +154,37 @@ fn drawn(path: &CStr, px: u32) -> Option<Drawn> {
             b"own:columns-symbolic" => Some(("fill='none' stroke='#fff' stroke-width='1.200'", "M2.600 2.600h10.800v10.800h-10.800zM6.200 2.600v10.800M9.800 2.600v10.800")),
             _ => None,
         };
-        let h = if let Some((how, d)) = own {
+        let svg = if let Some((how, d)) = own {
             let s = format!("<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'><path d='{d}' {how} stroke-linecap='round' stroke-linejoin='round'/></svg>");
             call!(r, c"rsvg_handle_new_from_data", (*const u8, usize, P) -> P, s.as_ptr(), s.len(), null_mut())
         } else { call!(r, c"rsvg_handle_new_from_file", (*const c_char, P) -> P, path.as_ptr(), null_mut()) };
-        if h.is_null() { return None; }
-        let s = call!(c, c"cairo_image_surface_create", (c_int, c_int, c_int) -> P, 0, px as c_int, px as c_int);
+        if svg.is_null() { return None; }
+        // Icons are square. Elsewhere it has the shape it wants to have, if it says so.
+        let (mut w, mut h) = (px.min(high), px.min(high));
+        if px != high {
+            let (mut a, mut b) = (0.0f64, 0.0f64);
+            if call!(r, c"rsvg_handle_get_intrinsic_size_in_pixels", (P, *mut f64, *mut f64) -> c_int, svg, &mut a, &mut b) != 0 && a > 0.0 && b > 0.0 { let k = (px as f64 / a).min(high as f64 / b); (w, h) = (((a * k).round() as u32).max(1), ((b * k).round() as u32).max(1)); }
+        }
+        let s = call!(c, c"cairo_image_surface_create", (c_int, c_int, c_int) -> P, 0, w as c_int, h as c_int);
         let cr = call!(c, c"cairo_create", (P) -> P, s);
-        let area = [0.0f64, 0.0, px as f64, px as f64];
-        let ok = call!(r, c"rsvg_handle_render_document", (P, P, *const f64, P) -> c_int, h, cr, area.as_ptr(), null_mut());
+        let area = [0.0f64, 0.0, w as f64, h as f64];
+        let ok = call!(r, c"rsvg_handle_render_document", (P, P, *const f64, P) -> c_int, svg, cr, area.as_ptr(), null_mut());
         call!(c, c"cairo_surface_flush", (P), s);
-        let (at, row) = (call!(c, c"cairo_image_surface_get_data", (P) -> *const u8, s), call!(c, c"cairo_image_surface_get_stride", (P) -> c_int, s) as usize);
-        let out = (ok != 0 && !at.is_null()).then(|| (0..px as usize).flat_map(|y| std::slice::from_raw_parts(at.add(y * row), px as usize * 4).iter().copied()).collect());
+        let out = if ok != 0 { surface(&c, s, w, h) } else { None };
         call!(c, c"cairo_destroy", (P), cr);
         call!(c, c"cairo_surface_destroy", (P), s);
-        call!(g, c"g_object_unref", (P), h);
-        Some((px, px, (0, 0), out?))
+        call!(g, c"g_object_unref", (P), svg);
+        Some((w, h, (0, 0), out?))
+    }
+}
+
+/// The pixels of a cairo surface of that size.
+/// # Safety
+/// It has to be an image surface with four bytes per pixel, or null.
+pub unsafe fn surface(c: &Lib, s: P, w: u32, h: u32) -> Option<Vec<u8>> {
+    unsafe {
+        let (at, row) = (call!(c, c"cairo_image_surface_get_data", (P) -> *const u8, s), call!(c, c"cairo_image_surface_get_stride", (P) -> c_int, s) as usize);
+        (!at.is_null()).then(|| { let mut out = Vec::with_capacity(w as usize * h as usize * 4); for y in 0..h as usize { out.extend_from_slice(std::slice::from_raw_parts(at.add(y * row), w as usize * 4)); } out })
     }
 }
 
@@ -182,6 +211,18 @@ fn read(path: &CStr, px: u32, high: u32) -> Option<Drawn> {
         call!(g, c"g_object_unref", (P), b);
         if t.is_null() { return None; }
         let full = if !known { (0, 0) } else if turned { (h as u32, w as u32) } else { (w as u32, h as u32) };
+        let out = bytes(&p, t);
+        call!(g, c"g_object_unref", (P), t);
+        let (w, h, out) = out?;
+        Some((w, h, full, out))
+    }
+}
+
+/// A pixbuf's size and its pixels, as bowu draws them.
+/// # Safety
+/// `t` has to be a pixbuf.
+pub unsafe fn bytes(p: &Lib, t: P) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
         let (w, h) = (call!(p, c"gdk_pixbuf_get_width", (P) -> c_int, t) as usize, call!(p, c"gdk_pixbuf_get_height", (P) -> c_int, t) as usize);
         let (row, n) = (call!(p, c"gdk_pixbuf_get_rowstride", (P) -> c_int, t) as usize, call!(p, c"gdk_pixbuf_get_n_channels", (P) -> c_int, t) as usize);
         let at = call!(p, c"gdk_pixbuf_read_pixels", (P) -> *const u8, t);
@@ -193,7 +234,6 @@ fn read(path: &CStr, px: u32, high: u32) -> Option<Drawn> {
                 out.extend([m(c[2]), m(c[1]), m(c[0]), a as u8]);
             }
         }
-        call!(g, c"g_object_unref", (P), t);
-        Some((w as u32, h as u32, full, out))
+        Some((w as u32, h as u32, out))
     }
 }

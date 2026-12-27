@@ -7,12 +7,12 @@ use crate::font::{Fonts, Glyph, Style};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u32)]
-pub enum Kind { /** A rounded rectangle, or its outline when `line` isn't 0. */ Rect, /** Soft edge `line` wide. */ Shadow, /** Coverage from the mask atlas. */ Mask, /** Colours from the picture atlas. */ Picture }
+pub enum Kind { /** A rounded rectangle, or its outline when `line` isn't 0. */ Rect, /** Soft edge `line` wide. */ Shadow, /** Coverage from the mask atlas. */ Mask, /** Colours from the picture atlas. */ Picture, /** A picture that isn't in an atlas, scaled smoothly. */ Apart }
 
 /// One rectangle on screen, in pixels. Laid out as the vertex shader reads it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
-pub struct Quad { pub rect: [f32; 4], /** x0, y0, x1, y1. */ pub clip: [f32; 4], /** Place in the atlas. */ pub uv: [f32; 4], /** RGBA, not premultiplied. */ pub color: [u8; 4], pub radius: f32, pub line: f32, pub kind: Kind }
+pub struct Quad { pub rect: [f32; 4], /** x0, y0, x1, y1. */ pub clip: [f32; 4], /** Place in the atlas. */ pub uv: [f32; 4], /** RGBA, not premultiplied. */ pub color: [u8; 4], pub radius: f32, pub line: f32, pub kind: Kind, /** Which picture, if it's one that isn't in an atlas. */ pub apart: u32 }
 
 /// Rows of packed pictures. Starts over when full, since what's on screen is quickly drawn again.
 pub struct Atlas { /** Changes when it has to be uploaded to a new texture. */ pub age: u32, pub size: u32, pub bytes: usize, pub data: Vec<u8>, shelves: Vec<(u32, u32, u32)>, /** Rows changed since they were last uploaded. */ pub dirty: (u32, u32) }
@@ -44,8 +44,29 @@ struct Spot { uv: [f32; 4], left: f32, top: f32, scale: f32, color: bool }
 /// A shaped line of text, shared while it stays on screen.
 pub struct Line { pub glyphs: Vec<Glyph>, pub width: f32 }
 
+/// A picture's bytes: our own, or in memory that belongs to someone else until this is dropped.
+pub enum Bytes { Own(Vec<u8>), Lent(Box<dyn AsRef<[u8]>>) }
+impl std::ops::Deref for Bytes { type Target = [u8]; fn deref(&self) -> &[u8] { match self { Bytes::Own(v) => v, Bytes::Lent(b) => (**b).as_ref() } } }
+impl From<Vec<u8>> for Bytes { fn from(v: Vec<u8>) -> Self { Bytes::Own(v) } }
+
+/// How a picture is stored that's too big for an atlas, or a new one in every frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Apart { /** Pixels from one row to the next. */ pub row: u32, /** Nothing shines through, whatever the fourth byte says. */ pub solid: bool }
+
 /// A decoded picture, premultiplied BGRA, or one byte of coverage per pixel when it takes the text's colour.
-pub struct Pixels { pub id: u32, pub w: u32, pub h: u32, pub mask: bool, pub data: Vec<u8> }
+pub struct Pixels { pub id: u32, pub w: u32, pub h: u32, pub mask: bool, pub data: Bytes, pub apart: Option<Apart> }
+impl Pixels {
+    /// One that's kept out of the atlas.
+    pub fn apart(id: u32, w: u32, h: u32, data: Vec<u8>) -> Self {
+        let solid = data.chunks(4096).all(|c| c.chunks_exact(4).fold(255, |a, p| a & p[3]) == 255);
+        Pixels { id, w, h, mask: false, data: data.into(), apart: Some(Apart { row: w, solid }) }
+    }
+    /// The bytes of a row, if they're there.
+    pub(crate) fn row(&self, y: usize) -> &[u8] {
+        let row = self.apart.map_or(self.w, |a| a.row) as usize * 4;
+        self.data.get(y * row..y * row + self.w as usize * 4).unwrap_or_default()
+    }
+}
 
 pub(crate) struct Fit { pub text: Box<str>, pub lines: Rc<[Rc<Line>]>, pub used: bool }
 
@@ -55,6 +76,8 @@ pub struct Painter {
     pub masks: Atlas,
     pub pictures: Atlas,
     pub clip: [f32; 4],
+    /// This frame's pictures that aren't in an atlas.
+    pub apart: Vec<Rc<Pixels>>,
     spots: HashMap<(u16, u32, i32, u8), Option<Spot>>,
     lines: HashMap<(Box<str>, Style), (Rc<Line>, bool)>,
     /// Text already cut to its room, by a hash of what it depends on.
@@ -67,11 +90,12 @@ pub struct Painter {
 }
 
 impl Painter {
-    pub fn new(family: &str) -> Self { Painter { quads: vec![], fonts: Fonts::new(family), masks: Atlas::new(512, 1), pictures: Atlas::new(512, 4), clip: [0.0; 4], spots: HashMap::new(), lines: HashMap::new(), fits: HashMap::new(), epoch: 0, shown: HashMap::new(), full: None, tight: [0; 2] } }
+    pub fn new(family: &str) -> Self { Painter { quads: vec![], fonts: Fonts::new(family), masks: Atlas::new(512, 1), pictures: Atlas::new(512, 4), clip: [0.0; 4], apart: vec![], spots: HashMap::new(), lines: HashMap::new(), fits: HashMap::new(), epoch: 0, shown: HashMap::new(), full: None, tight: [0; 2] } }
 
     /// Starts a frame, forgetting text the last one didn't show.
     pub fn begin(&mut self, w: f32, h: f32) {
         self.quads.clear();
+        self.apart.clear();
         self.clip = [0.0, 0.0, w, h];
         for a in [&mut self.masks, &mut self.pictures] { if a.size == 0 { a.resize(512); } }
         self.lines.retain(|_, l| std::mem::take(&mut l.1));
@@ -101,14 +125,24 @@ impl Painter {
         self.masks.resize(0);
         self.pictures.resize(0);
         (self.spots, self.shown, self.quads) = (HashMap::new(), HashMap::new(), vec![]);
+        self.apart = vec![];
         self.lines.shrink_to_fit();
         self.fits.shrink_to_fit();
     }
 
-    /// Draws a picture at its own size, centred in `r`.
-    pub fn picture(&mut self, i: &Pixels, r: [f32; 4], tint: [u8; 4]) {
+    /// Draws a picture at its own size, centred in `r`. One that isn't in the atlas fills `r` as far as its shape allows.
+    pub fn picture(&mut self, i: &Rc<Pixels>, r: [f32; 4], tint: [u8; 4]) {
         let c = self.clip;
         if r[0] >= c[2] || r[1] >= c[3] || r[0] + r[2] <= c[0] || r[1] + r[3] <= c[1] { return; }
+        if i.apart.is_some() {
+            if i.w == 0 || i.h == 0 { return; }
+            let (iw, ih) = (i.w as f32, i.h as f32);
+            let k = (r[2] / iw).min(r[3] / ih);
+            // One made for this place is a fraction of a pixel off at most, and stays as sharp as it is.
+            let (w, h) = if (iw * k - iw).abs() < 1.5 && (ih * k - ih).abs() < 1.5 { (iw, ih) } else { ((iw * k).round().max(1.0), (ih * k).round().max(1.0)) };
+            if !self.apart.iter().any(|a| a.id == i.id) { self.apart.push(i.clone()); }
+            return self.push(Quad { rect: [(r[0] + (r[2] - w) / 2.0).round(), (r[1] + (r[3] - h) / 2.0).round(), w, h], clip: [0.0; 4], uv: [0.0, 0.0, iw, ih], color: [255, 255, 255, tint[3]], radius: 0.0, line: 0.0, kind: Kind::Apart, apart: i.id });
+        }
         let uv = match self.shown.get(&i.id) {
             Some(uv) => *uv,
             None => {
@@ -122,7 +156,7 @@ impl Painter {
         let Some(uv) = uv else { return };
         let k = (r[2] / uv[2]).min(r[3] / uv[3]).min(1.0);
         let (w, h) = (uv[2] * k, uv[3] * k);
-        self.push(Quad { rect: [(r[0] + (r[2] - w) / 2.0).round(), (r[1] + (r[3] - h) / 2.0).round(), w, h], clip: [0.0; 4], uv, color: if i.mask { tint } else { [255, 255, 255, tint[3]] }, radius: 0.0, line: 0.0, kind: if i.mask { Kind::Mask } else { Kind::Picture } });
+        self.push(Quad { rect: [(r[0] + (r[2] - w) / 2.0).round(), (r[1] + (r[3] - h) / 2.0).round(), w, h], clip: [0.0; 4], uv, color: if i.mask { tint } else { [255, 255, 255, tint[3]] }, radius: 0.0, line: 0.0, kind: if i.mask { Kind::Mask } else { Kind::Picture }, apart: 0 });
     }
 
     pub fn push(&mut self, mut q: Quad) {
@@ -131,9 +165,9 @@ impl Painter {
         q.clip = c;
         self.quads.push(q);
     }
-    pub fn rect(&mut self, rect: [f32; 4], radius: f32, color: [u8; 4]) { self.push(Quad { rect, clip: [0.0; 4], uv: [0.0; 4], color, radius, line: 0.0, kind: Kind::Rect }); }
-    pub fn outline(&mut self, rect: [f32; 4], radius: f32, line: f32, color: [u8; 4]) { self.push(Quad { rect, clip: [0.0; 4], uv: [0.0; 4], color, radius, line, kind: Kind::Rect }); }
-    pub fn shadow(&mut self, r: [f32; 4], radius: f32, blur: f32, color: [u8; 4]) { self.push(Quad { rect: [r[0] - blur, r[1] - blur, r[2] + blur * 2.0, r[3] + blur * 2.0], clip: [0.0; 4], uv: [0.0; 4], color, radius, line: blur, kind: Kind::Shadow }); }
+    pub fn rect(&mut self, rect: [f32; 4], radius: f32, color: [u8; 4]) { self.push(Quad { rect, clip: [0.0; 4], uv: [0.0; 4], color, radius, line: 0.0, kind: Kind::Rect, apart: 0 }); }
+    pub fn outline(&mut self, rect: [f32; 4], radius: f32, line: f32, color: [u8; 4]) { self.push(Quad { rect, clip: [0.0; 4], uv: [0.0; 4], color, radius, line, kind: Kind::Rect, apart: 0 }); }
+    pub fn shadow(&mut self, r: [f32; 4], radius: f32, blur: f32, color: [u8; 4]) { self.push(Quad { rect: [r[0] - blur, r[1] - blur, r[2] + blur * 2.0, r[3] + blur * 2.0], clip: [0.0; 4], uv: [0.0; 4], color, radius, line: blur, kind: Kind::Shadow, apart: 0 }); }
 
     pub fn line(&mut self, text: &str, s: Style) -> Rc<Line> {
         // Borrowing the key would need a second lookup type; names are short.
@@ -152,7 +186,7 @@ impl Painter {
             let part = ((gx - gx.floor()) * 4.0) as u8;
             let Some(p) = self.spot(g, s.size, part) else { continue };
             let k = p.scale;
-            self.push(Quad { rect: [gx.floor() + p.left * k, y + g.y.round() - p.top * k, p.uv[2] * k, p.uv[3] * k], clip: [0.0; 4], uv: p.uv, color: if p.color { [255, 255, 255, color[3]] } else { color }, radius: 0.0, line: 0.0, kind: if p.color { Kind::Picture } else { Kind::Mask } });
+            self.push(Quad { rect: [gx.floor() + p.left * k, y + g.y.round() - p.top * k, p.uv[2] * k, p.uv[3] * k], clip: [0.0; 4], uv: p.uv, color: if p.color { [255, 255, 255, color[3]] } else { color }, radius: 0.0, line: 0.0, kind: if p.color { Kind::Picture } else { Kind::Mask }, apart: 0 });
         }
     }
 
@@ -172,7 +206,18 @@ impl Painter {
     }
 
     /// Draws the frame into premultiplied BGRA pixels, within `area` (x0, y0, x1, y1).
-    pub fn draw(&self, out: &mut [u32], width: usize, area: [i32; 4]) { for q in &self.quads { draw(self, q, out, width, area); } }
+    pub fn draw(&self, out: &mut [u32], width: usize, area: [i32; 4]) {
+        // Whatever is below something that covers all of it can't be seen. That saves most of the work while a film plays.
+        let first = self.quads.iter().rposition(|q| self.hides(q, area)).unwrap_or(0);
+        for q in &self.quads[first..] { draw(self, q, out, width, area); }
+    }
+    fn hides(&self, q: &Quad, a: [i32; 4]) -> bool {
+        if q.color[3] != 255 || q.line != 0.0 || !(q.kind == Kind::Rect || q.kind == Kind::Apart && self.find(q.apart).is_some_and(|p| p.apart.is_some_and(|a| a.solid))) { return false; }
+        // The corners are missing, so it has to be clear of them on one side.
+        let within = |x: f32, y: f32| a[0] as f32 >= (q.rect[0] + x).max(q.clip[0]) && a[2] as f32 <= (q.rect[0] + q.rect[2] - x).min(q.clip[2]) && a[1] as f32 >= (q.rect[1] + y).max(q.clip[1]) && a[3] as f32 <= (q.rect[1] + q.rect[3] - y).min(q.clip[3]);
+        within(q.radius, 0.0) || within(0.0, q.radius)
+    }
+    fn find(&self, id: u32) -> Option<&Rc<Pixels>> { self.apart.iter().find(|p| p.id == id) }
 }
 
 /// A colour scaled by coverage, 0 to 256, and what share of the old colour stays. `c` is premultiplied, 0 to 255.
@@ -187,6 +232,34 @@ fn scaled(c: [u32; 4], a: u32) -> (u32, u32) {
 fn mix(d: u32, (c, keep): (u32, u32)) -> u32 { c.wrapping_add(((d & 0xff00ff) * keep) >> 8 & 0xff00ff).wrapping_add(((d >> 8 & 0xff00ff) * keep) & 0xff00ff00) }
 #[inline(always)]
 fn over(dst: &mut u32, c: [u32; 4], a: u32) { *dst = mix(*dst, scaled(c, a)); }
+
+/// A colour `f` of 256 parts on the way from one to another.
+#[inline(always)]
+fn between(a: u32, b: u32, f: u32) -> u32 {
+    let g = 256 - f;
+    (((a & 0xff00ff) * g + (b & 0xff00ff) * f) >> 8 & 0xff00ff) | (((a >> 8 & 0xff00ff) * g + (b >> 8 & 0xff00ff) * f) & 0xff00ff00)
+}
+
+/// One row of a picture that isn't in an atlas, from `x0` on. `a` is how much of it shows, up to 256.
+fn stretch(p: &Pixels, q: &Quad, out: &mut [u32], x0: i32, py: f32, a: u32) {
+    let (r, solid) = (q.rect, if p.apart.is_some_and(|a| a.solid) { 255 << 24 } else { 0 });
+    let pixel = |row: &[u8], x: usize| row.get(x * 4..x * 4 + 4).map_or(0, |b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) | solid);
+    let put = |d: &mut u32, c: u32| if a == 256 && c >> 24 == 255 { *d = c; } else if c != 0 { over(d, [c & 255, c >> 8 & 255, c >> 16 & 255, c >> 24], a); };
+    if r[2] == q.uv[2] && r[3] == q.uv[3] {
+        let from = p.row((py - r[1]) as usize).get((x0 - r[0] as i32).max(0) as usize * 4..).unwrap_or_default().as_chunks::<4>().0;
+        if a == 256 && solid != 0 { for (d, s) in out.iter_mut().zip(from) { *d = u32::from_ne_bytes(*s) | solid; } } else { for (d, s) in out.iter_mut().zip(from) { put(d, u32::from_ne_bytes(*s) | solid); } }
+        return;
+    }
+    let (sx, sy) = (q.uv[2] / r[2], q.uv[3] / r[3]);
+    let v = ((py - r[1]) * sy - 0.5).clamp(0.0, q.uv[3] - 1.0);
+    let (up, down, fy) = (p.row(v as usize), p.row((v as usize + 1).min(p.h as usize - 1)), (v.fract() * 256.0) as u32);
+    for (i, d) in out.iter_mut().enumerate() {
+        let u = ((x0 as f32 + i as f32 + 0.5 - r[0]) * sx - 0.5).clamp(0.0, q.uv[2] - 1.0);
+        let (l, fx) = (u as usize, (u.fract() * 256.0) as u32);
+        let n = (l + 1).min(p.w as usize - 1);
+        put(d, between(between(pixel(up, l), pixel(up, n), fx), between(pixel(down, l), pixel(down, n), fx), fy));
+    }
+}
 
 /// Distance to the edge of a rounded rectangle, less than 0 inside.
 #[inline]
@@ -242,6 +315,7 @@ fn draw(p: &Painter, q: &Quad, out: &mut [u32], width: usize, area: [i32; 4]) {
                 for x in (x0..ia).chain(ib.max(ia)..x1) { let k = cover(x); if k > 0 { over(&mut row[x as usize], col, k); } }
                 if ia < ib { let k = cover(ia); if k > 0 { let m = scaled(col, k); for d in &mut row[ia as usize..ib as usize] { *d = mix(*d, m); } } }
             }
+            Kind::Apart => if let Some(i) = p.find(q.apart) { stretch(i, q, &mut row[x0 as usize..x1 as usize], x0, py, a + (a >> 7)); },
             Kind::Mask | Kind::Picture => {
                 let (sx, sy) = (q.uv[2] / r[2], q.uv[3] / r[3]);
                 let v = (q.uv[1] + ((py - r[1]) * sy).clamp(0.0, q.uv[3] - 1.0)) as usize;
@@ -275,7 +349,7 @@ mod blend_tests {
     }
     #[test]
     fn a_shadow_is_even_between_its_corners() {
-        let q = Quad { rect: [2.5, 1.0, 90.0, 60.0], clip: [0.0, 0.0, 100.0, 64.0], uv: [0.0; 4], color: [0, 0, 0, 200], radius: 9.0, line: 12.0, kind: Kind::Shadow };
+        let q = Quad { rect: [2.5, 1.0, 90.0, 60.0], clip: [0.0, 0.0, 100.0, 64.0], uv: [0.0; 4], color: [0, 0, 0, 200], radius: 9.0, line: 12.0, kind: Kind::Shadow, apart: 0 };
         let p = Painter::new("Sans");
         let mut v = vec![u32::MAX; 6400];
         draw(&p, &q, &mut v, 100, [0, 0, 100, 64]);
@@ -286,5 +360,28 @@ mod blend_tests {
             over(&mut want, [0, 0, 0, 200], (k * k * (3.0 - 2.0 * k) * 256.0) as u32);
             assert!((want & 255).abs_diff(v[y * 100 + x] & 255) <= 1, "{x},{y}");
         } }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_apart() {
+        let px = |v: &[u32]| v.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>();
+        let (a, b) = (0xff000000u32, 0xff00ff00u32);
+        let solid = Pixels::apart(7, 2, 1, px(&[a, b]));
+        assert!(solid.apart.unwrap().solid && !Pixels::apart(8, 2, 1, px(&[a, 0x80000000])).apart.unwrap().solid);
+        let q = |w: f32| Quad { rect: [0.0, 0.0, w, 1.0], uv: [0.0, 0.0, 2.0, 1.0], clip: [0.0, 0.0, 99.0, 99.0], color: [255; 4], radius: 0.0, line: 0.0, kind: Kind::Apart, apart: 7 };
+        let row = |w: f32| { let mut out = vec![0u32; w as usize]; stretch(&solid, &q(w), &mut out, 0, 0.5, 256); out };
+        assert_eq!(row(2.0), [a, b]);
+        // Enlarged it goes over from one to the other.
+        let v = row(8.0);
+        assert!(v[0] == a && v[7] >> 8 & 255 >= 254 && v.is_sorted() && v[4] != a && v[3] != b, "{v:x?}");
+        // One that's shorter than it says draws nothing rather than fail.
+        let short = Pixels { data: vec![0; 3].into(), ..Pixels::apart(9, 2, 1, px(&[a, b])) };
+        stretch(&short, &q(2.0), &mut [0; 2], 0, 0.5, 256);
+        assert_eq!(between(0x10203040, 0x10203040, 77), 0x10203040);
     }
 }

@@ -396,7 +396,7 @@ impl Window {
     fn draw_ghost(&mut self, app: &mut impl Program, p: &mut Painter) {
         let k = self.scale as f32 / 120.0;
         let Some((surface, view, old)) = &mut self.ghost else { return };
-        let frame = std::mem::take(&mut p.quads);
+        let (frame, apart) = (std::mem::take(&mut p.quads), std::mem::take(&mut p.apart));
         let mut r = [0.0; 4];
         for _ in 0..8 {
             p.begin(4096.0, 4096.0);
@@ -416,7 +416,7 @@ impl Window {
             wl.destroy();
             *old = std::mem::take(&mut p.quads);
         }
-        p.quads = frame;
+        (p.quads, p.apart) = (frame, apart);
     }
     /// How many quick presses the last one made.
     pub fn clicks(&self) -> u32 { self.click.3 }
@@ -467,7 +467,7 @@ impl Window {
         } else if self.streak >= 4 && self.coming.is_none() && !self.no_gpu {
             let (d, s, w, (tx, rx)) = (self.conn.backend().display_ptr() as usize, self.surface.id().as_ptr() as usize, self.waker.clone(), mpsc::channel());
             // SAFETY: the connection and surface live until the program ends, and `run` waits for this thread.
-            std::thread::spawn(move || { tx.send(unsafe { Gpu::new(d as _, s as _, size) }).ok(); w.wake(); });
+            std::thread::spawn(move || { tx.send(unsafe { Gpu::new(d as _, s as _) }).ok(); w.wake(); });
             self.coming = Some(rx);
         }
         self.draw_cpu(p, size, new);
@@ -629,7 +629,7 @@ mod tests {
 
     #[test]
     fn only_what_changed_is_drawn_again() {
-        let q = |x: f32, color| Quad { rect: [x, 10.0, 20.0, 20.0], clip: [0.0, 0.0, 100.0, 50.0], uv: [0.0; 4], color, radius: 0.0, line: 0.0, kind: Kind::Rect };
+        let q = |x: f32, color| Quad { rect: [x, 10.0, 20.0, 20.0], clip: [0.0, 0.0, 100.0, 50.0], uv: [0.0; 4], color, radius: 0.0, line: 0.0, kind: Kind::Rect, apart: 0 };
         let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
         let mut p = Painter::new("Sans");
         p.quads = vec![q(0.0, red), q(30.0, blue), q(60.5, red)];
