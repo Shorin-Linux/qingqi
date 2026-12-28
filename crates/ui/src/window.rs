@@ -3,6 +3,7 @@
 //! Frames are drawn by the CPU until several follow each other closely. Then the graphics driver is
 //! loaded in the background, and let go again once nothing has moved for a while.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, mpsc};
@@ -86,6 +87,14 @@ struct Seat {
     selection: Option<wl_data_offer::WlDataOffer>, drag: Option<(wl_data_offer::WlDataOffer, u32)>,
 }
 
+/// What was held with each key that waits to be handled, and whether it only came again. By then the seat may have moved on.
+#[derive(Default)]
+struct Keys { wait: VecDeque<(Mods, bool)>, now: (Mods, bool) }
+impl Keys {
+    fn came(&mut self, m: Mods, again: bool) { self.wait.push_back((m, again)); }
+    fn next(&mut self) { self.now = self.wait.pop_front().unwrap_or_default(); }
+}
+
 /// `old` is the part that doesn't show the newest frame yet: x0, y0, x1, y1.
 struct Buffer { wl: wl_buffer::WlBuffer, fd: OwnedFd, size: (u32, u32), busy: bool, old: [i32; 4] }
 
@@ -97,7 +106,7 @@ pub struct Window {
     size: (i32, i32), /** Only the program changes the size. */ fixed: bool, scale: u32, configured: bool, /** The compositor waits for a commit. */ acked: bool, dirty: bool, brief: bool, waiting: bool, closed: bool,
     buffers: Vec<Buffer>,
     gpu: Option<Gpu>, coming: Option<mpsc::Receiver<Result<Gpu, String>>>, no_gpu: bool, /** Recent frames, to tell movement from a single change. */ streak: u32, last: Instant, idle: bool, /** What's on screen: its parts, the atlas they refer to and the size. */ shown: (Vec<Quad>, u32, (u32, u32)), /** The driver was in use, or this is the start, so there's much to give back. */ heavy: bool, began: Option<Instant>,
-    events: Vec<Event>, waker: Waker, timer: Option<Instant>, sent: mpsc::Sender<Event>, inbox: mpsc::Receiver<Event>, next: u64,
+    events: Vec<Event>, keys: Keys, waker: Waker, timer: Option<Instant>, sent: mpsc::Sender<Event>, inbox: mpsc::Receiver<Event>, next: u64,
     click: (Instant, (f32, f32), Button, u32), cursor: Cursor,
     /// What we put on the clipboard, and what we're dragging.
     own: Option<(wl_data_source::WlDataSource, Arc<Formats>)>, dragging: Option<wl_data_source::WlDataSource>,
@@ -219,7 +228,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, u32> for Window {
                 let m = t.mods;
                 let Some(k) = &mut t.keymap else { return };
                 if t.rate.0 > 0 && k.repeats(key) { t.repeat = Some((key, Instant::now() + Duration::from_millis(t.rate.1.into()), false)); }
-                if let Some(k) = k.key(key, m) { s.events.push(Event::Key(k)); }
+                if let Some(k) = k.key(key, m) { s.keys.came(m, false); s.events.push(Event::Key(k)); }
             }
             _ => {}
         }
@@ -348,6 +357,10 @@ impl Window {
     pub fn mods(&self) -> Mods { self.seats.get(self.active).map(|s| s.2.mods).unwrap_or_default() }
     /// Whether the last key only comes again because it's held down.
     pub fn is_repeat(&self) -> bool { self.seats.get(self.active).is_some_and(|s| s.2.repeat.is_some_and(|r| r.2)) }
+    /// What was held when the key of the last `Event::Key` was pressed. `mods` is what's held by now.
+    pub fn key_mods(&self) -> Mods { self.keys.now.0 }
+    /// Whether that key had only come again because it was held down.
+    pub fn key_repeats(&self) -> bool { self.keys.now.1 }
     /// Whether a key that would come again is down.
     pub fn is_held(&self) -> bool { self.seats.iter().any(|s| s.2.repeat.is_some()) }
     /// Another size for a window that started with its smallest one, which nobody else can change.
@@ -623,7 +636,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let (sent, inbox) = mpsc::channel();
     let mut w = Window {
         conn: conn.clone(), q: q.clone(), globals, surface, view, top, shell: base, xdg: xs, popups: vec![], light: false, seats: vec![], active: 0, size, fixed: size == min, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
-        gpu: None, coming: None, no_gpu: std::env::var_os("BOWU_CPU").is_some(), streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], waker, timer: None, sent, inbox, next: 0,
+        gpu: None, coming: None, no_gpu: std::env::var_os("BOWU_CPU").is_some(), streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], keys: Keys::default(), waker, timer: None, sent, inbox, next: 0,
         click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, name: None, exported: None, ghost: None,
     };
     for g in w.globals.contents().clone_list() { if g.interface == "wl_seat" { let r = w.globals.registry().clone(); w.add_seat(&r, g.name, g.version, &q); } }
@@ -637,11 +650,11 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
         let now = Instant::now();
         for i in 0..w.seats.len() {
             let t = &mut w.seats[i].2;
-            if let Some((c, at, _)) = t.repeat && at <= now && let Some(k) = &mut t.keymap { t.repeat = Some((c, now + Duration::from_millis(1000 / t.rate.0.max(1) as u64), true)); if let Some(k) = k.key(c, t.mods) { w.events.push(Event::Key(k)); } }
+            if let Some((c, at, _)) = t.repeat && at <= now && let Some(k) = &mut t.keymap { t.repeat = Some((c, now + Duration::from_millis(1000 / t.rate.0.max(1) as u64), true)); if let Some(k) = k.key(c, t.mods) { w.keys.came(t.mods, true); w.events.push(Event::Key(k)); } }
         }
         if w.timer.is_some_and(|t| t <= now) { w.timer = None; w.events.push(Event::Timer); }
         while let Ok(x) = w.inbox.try_recv() { w.events.push(x); }
-        if !w.events.is_empty() { for x in std::mem::take(&mut w.events) { app.event(x, &mut w); } continue; }
+        if !w.events.is_empty() { for x in std::mem::take(&mut w.events) { if matches!(x, Event::Key(_)) { w.keys.next(); } app.event(x, &mut w); } continue; }
         if w.dirty { w.draw_ghost(&mut app, &mut p); }
         if (w.dirty || w.light) && w.configured { w.sync_popups(&mut app); w.draw_popups(&mut app, &mut p); if !w.popups.is_empty() { conn.flush().ok(); } }
         if w.dirty && w.configured && !w.waiting { w.draw(&mut app, &mut p); }
@@ -680,6 +693,18 @@ mod tests {
         old = owed(old, [0, 0, 1000, 740], small, small);
         assert_eq!(old, [0, 0, 1000, 740]);
         assert_eq!(owed([0; 4], [0, 0, 5, 5], large, small), [0, 0, 1265, 740]);
+    }
+
+    #[test]
+    fn a_key_keeps_what_was_held_with_it() {
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let mut k = Keys::default();
+        // All of this may have come before the first is handled.
+        k.came(ctrl, false);
+        k.came(ctrl, true);
+        k.came(Mods::default(), false);
+        let mut next = || { k.next(); k.now };
+        assert_eq!([next(), next(), next()], [(ctrl, false), (ctrl, true), (Mods::default(), false)]);
     }
 
     #[test]
