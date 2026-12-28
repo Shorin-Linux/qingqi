@@ -95,6 +95,9 @@ fn cached_interface() -> Option<(String, String, bool)> {
     Some((l.next()?, l.next()?, l.next()? == "dark"))
 }
 
+/// Whether `gsettings` has ever been asked. Without that, the first window may start with another font.
+pub fn is_known() -> bool { cached_interface().is_some() }
+
 /// One value from what `gsettings list-recursively` prints: the schema, the key and the value on each line.
 fn setting(all: &str, key: &str) -> Option<String> {
     all.lines().find_map(|l| l.split_once(' ')?.1.strip_prefix(key)?.strip_prefix(' ')).map(|v| v.trim().trim_matches('\'').to_owned())

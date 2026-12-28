@@ -129,8 +129,8 @@ pub fn confine() {
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0); libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL); libc::setrlimit(libc::RLIMIT_AS, &most); }
 }
 
-/// The helper's side.
-pub fn serve() {
+/// The helper's side. `icons` if that's all it's for: they're small and plain, so a PNG is read the quick way.
+pub fn serve(icons: bool) {
     confine();
     crate::shut::shut_in(crate::shut::Needs::Programs);
     let mut out = std::io::stdout().lock();
@@ -138,7 +138,7 @@ pub fn serve() {
         let mut w = l.split(' ');
         let (Some(px), Some(high), Some(mask), Some(hex)) = (w.next().and_then(|v| v.parse().ok()), w.next().and_then(|v| v.parse().ok()), w.next(), w.next()) else { return };
         if px == 0 { for l in [c"librsvg-2.so.2", c"libcairo.so.2"] { Lib::open(l); } }
-        if give(&mut out, &if px == 0 { None } else { decode(&unhex(hex), px, high, mask == "1") }.unwrap_or_default()).is_err() { return; }
+        if give(&mut out, &if px == 0 { None } else { decode(&unhex(hex), px, high, mask == "1", icons) }.unwrap_or_default()).is_err() { return; }
     }
 }
 
@@ -153,10 +153,10 @@ macro_rules! call { ($l:expr, $n:literal, ($($t:ty),*) $(-> $r:ty)?, $($a:expr),
 pub(crate) use call;
 
 /// Premultiplied BGRA, or coverage for a mask, at most `px` wide and `high` high.
-fn decode(f: &Path, px: u32, high: u32, mask: bool) -> Option<Drawn> {
+fn decode(f: &Path, px: u32, high: u32, mask: bool, quick: bool) -> Option<Drawn> {
     let path = CString::new(f.as_os_str().as_bytes()).ok()?;
     let svg = f.as_os_str().as_bytes().starts_with(b"own:") || f.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
-    let (w, h, full, d) = if svg { drawn(&path, px, high) } else { None }.or_else(|| read(&path, px, high))?;
+    let (w, h, full, d) = if svg { drawn(&path, px, high) } else { None }.or_else(|| read(&path, px, high, quick))?;
     Some((w, h, full, if mask { d.chunks_exact(4).map(|p| p[3]).collect() } else { d }))
 }
 
@@ -246,8 +246,8 @@ fn preview(path: &CStr, px: u32, high: u32) -> Option<Drawn> {
     }
 }
 
-fn read(path: &CStr, px: u32, high: u32) -> Option<Drawn> {
-    if path.to_bytes().ends_with(b".png") && path.to_bytes().windows(12).any(|w| w == b"/thumbnails/") && let Some(d) = preview(path, px, high) { return Some(d); }
+fn read(path: &CStr, px: u32, high: u32, quick: bool) -> Option<Drawn> {
+    if path.to_bytes().ends_with(b".png") && (quick || path.to_bytes().windows(12).any(|w| w == b"/thumbnails/")) && let Some(d) = preview(path, px, high) { return Some(d); }
     let (p, g) = (Lib::open(c"libgdk_pixbuf-2.0.so.0")?, Lib::open(c"libgobject-2.0.so.0")?);
     // SAFETY: as above, for gdk-pixbuf.
     unsafe {
