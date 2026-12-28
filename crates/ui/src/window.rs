@@ -16,7 +16,7 @@ use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_ma
 use wayland_protocols::wp::text_input::zv3::client::{zwp_text_input_manager_v3::ZwpTextInputManagerV3, zwp_text_input_v3::{self, ZwpTextInputV3}};
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1};
-use wayland_protocols::xdg::foreign::zv2::client::{zxdg_imported_v2::ZxdgImportedV2, zxdg_importer_v2::ZxdgImporterV2};
+use wayland_protocols::xdg::foreign::zv2::client::{zxdg_exported_v2::{self, ZxdgExportedV2}, zxdg_exporter_v2::ZxdgExporterV2, zxdg_imported_v2::ZxdgImportedV2, zxdg_importer_v2::ZxdgImporterV2};
 use wayland_protocols::xdg::shell::client::{xdg_positioner::XdgPositioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::gpu::Gpu;
@@ -102,6 +102,8 @@ pub struct Window {
     /// What we put on the clipboard, and what we're dragging.
     own: Option<(wl_data_source::WlDataSource, Arc<Formats>)>, dragging: Option<wl_data_source::WlDataSource>,
     ime: Option<[f32; 4]>, drop_move: bool,
+    /// What other programs may call this window, and what keeps that true.
+    name: Option<String>, exported: Option<ZxdgExportedV2>,
     /// The picture beside the pointer during a drag, and what it was drawn from.
     ghost: Option<(wl_surface::WlSurface, Option<WpViewport>, Vec<Quad>)>,
 }
@@ -114,7 +116,7 @@ const LONG_REST: Duration = Duration::from_secs(10);
 const HIDDEN: Duration = Duration::from_millis(500);
 
 macro_rules! quiet { ($($t:ty),* $(,)?) => { $(impl Dispatch<$t, ()> for Window { fn event(_: &mut Self, _: &$t, _: <$t as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} })* } }
-quiet!(wl_compositor::WlCompositor, wl_surface::WlSurface, wl_region::WlRegion, XdgPositioner, wl_shm::WlShm, wl_shm_pool::WlShmPool, WpViewporter, WpViewport, WpFractionalScaleManagerV1, wl_data_device_manager::WlDataDeviceManager, WpCursorShapeManagerV1, WpCursorShapeDeviceV1, ZwpTextInputManagerV3, ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ZxdgImporterV2, ZxdgImportedV2);
+quiet!(wl_compositor::WlCompositor, wl_surface::WlSurface, wl_region::WlRegion, XdgPositioner, wl_shm::WlShm, wl_shm_pool::WlShmPool, WpViewporter, WpViewport, WpFractionalScaleManagerV1, wl_data_device_manager::WlDataDeviceManager, WpCursorShapeManagerV1, WpCursorShapeDeviceV1, ZwpTextInputManagerV3, ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ZxdgImporterV2, ZxdgImportedV2, ZxdgExporterV2);
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Window {
     fn event(s: &mut Self, r: &wl_registry::WlRegistry, e: wl_registry::Event, _: &GlobalListContents, _: &Connection, q: &QueueHandle<Self>) {
@@ -137,6 +139,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
         }
     }
 }
+impl Dispatch<ZxdgExportedV2, ()> for Window { fn event(s: &mut Self, _: &ZxdgExportedV2, e: zxdg_exported_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let zxdg_exported_v2::Event::Handle { handle } = e { s.name = Some(handle); } } }
 impl Dispatch<wl_callback::WlCallback, ()> for Window { fn event(s: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if s.is_hidden() { s.events.push(Event::Wake); } s.waiting = false; } }
 impl Dispatch<wl_buffer::WlBuffer, ()> for Window { fn event(s: &mut Self, b: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let Some(x) = s.buffers.iter_mut().chain(s.popups.iter_mut().flat_map(|o| &mut o.buffers)).find(|x| x.wl == *b) { x.busy = false; } } }
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Window { fn event(s: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let wp_fractional_scale_v1::Event::PreferredScale { scale } = e { s.scale = scale; s.dirty = true; } } }
@@ -334,6 +337,9 @@ impl Window {
 
     /// Nobody has seen the last frame for a while: another workspace, or covered.
     pub fn is_hidden(&self) -> bool { self.waiting && self.began.is_some_and(|t| t.elapsed() > HIDDEN) }
+    /// Asks to hear when the window is seen next, without drawing anything. `is_hidden` then tells the truth even if nothing has
+    /// changed for long, and there's an `Event::Wake` once it's seen again after that.
+    pub fn look(&mut self) { if self.configured && !self.waiting && self.began.is_some() { self.surface.frame(&self.q, ()); self.surface.commit(); (self.waiting, self.began) = (true, Some(Instant::now())); } }
     pub fn redraw(&mut self) { self.dirty = true; self.redraw_popups(); }
     /// For an animation too short and small to start the GPU for.
     pub fn redraw_briefly(&mut self) { (self.dirty, self.brief) = (true, true); }
@@ -346,6 +352,11 @@ impl Window {
     pub fn is_held(&self) -> bool { self.seats.iter().any(|s| s.2.repeat.is_some()) }
     /// Another size for a window that started with its smallest one, which nobody else can change.
     pub fn resize(&mut self, w: i32, h: i32) { if self.fixed && self.size != (w, h) { self.top.set_min_size(w, h); self.top.set_max_size(w, h); self.size = (w, h); self.redraw(); } }
+    /// The name by which another program can put its windows on this one, as in what `run` takes as `parent`. Asked for by the first call, and there a moment later.
+    pub fn name(&mut self) -> Option<&str> {
+        if self.exported.is_none() { self.exported = self.globals.bind::<ZxdgExporterV2, _, _>(&self.q, 1..=1, ()).ok().map(|x| x.export_toplevel(&self.surface, &self.q, ())); }
+        self.name.as_deref()
+    }
     pub fn set_title(&self, t: &str) { self.top.set_title(t.into()); }
     /// Sends `Event::Timer`, sooner if something already asked for that.
     pub fn wake_after(&mut self, d: Duration) { let t = Instant::now() + d; self.timer = Some(self.timer.map_or(t, |o| o.min(t))); }
@@ -613,7 +624,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let mut w = Window {
         conn: conn.clone(), q: q.clone(), globals, surface, view, top, shell: base, xdg: xs, popups: vec![], light: false, seats: vec![], active: 0, size, fixed: size == min, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
         gpu: None, coming: None, no_gpu: std::env::var_os("BOWU_CPU").is_some(), streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], waker, timer: None, sent, inbox, next: 0,
-        click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, ghost: None,
+        click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, name: None, exported: None, ghost: None,
     };
     for g in w.globals.contents().clone_list() { if g.interface == "wl_seat" { let r = w.globals.registry().clone(); w.add_seat(&r, g.name, g.version, &q); } }
     conn.flush().ok();
