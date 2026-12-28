@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// sRGB with alpha, each 0 to 1.
 pub type Rgba = [f32; 4];
@@ -88,9 +89,13 @@ fn eval(s: &str, defs: &Defs, depth: u8) -> Option<Rgba> {
 
 fn cache_file() -> PathBuf { crate::cache_dir().join("bowu/interface") }
 
+/// What this program knows of it. Another one may have asked before, and written it down.
+static KNOWN: Mutex<String> = Mutex::new(String::new());
+
 /// What `gsettings` said last time. Asking it takes a process, which would slow the start down.
 fn cached_interface() -> Option<(String, String, bool)> {
     let s = std::fs::read_to_string(cache_file()).ok()?;
+    s.clone_into(&mut KNOWN.lock().unwrap());
     let mut l = s.lines().map(str::to_owned);
     Some((l.next()?, l.next()?, l.next()? == "dark"))
 }
@@ -103,7 +108,7 @@ fn setting(all: &str, key: &str) -> Option<String> {
     all.lines().find_map(|l| l.split_once(' ')?.1.strip_prefix(key)?.strip_prefix(' ')).map(|v| v.trim().trim_matches('\'').to_owned())
 }
 
-/// Asks `gsettings` and remembers the answer for [`load`]. True when something changed.
+/// Asks `gsettings` and remembers the answer for [`load`]. True when that would say something new.
 pub fn refresh_interface() -> bool {
     let Ok(o) = std::process::Command::new("gsettings").args(["list-recursively", "org.gnome.desktop.interface"]).output() else { return false };
     let all = String::from_utf8_lossy(&o.stdout);
@@ -111,8 +116,8 @@ pub fn refresh_interface() -> bool {
     let (Some(icons), Some(font)) = (get("icon-theme"), get("font-name")) else { return false };
     let new = format!("{icons}\n{font}\n{}\n", if get("color-scheme").is_some_and(|s| s.contains("dark")) { "dark" } else { "light" });
     let file = cache_file();
-    if std::fs::read_to_string(&file).is_ok_and(|old| old == new) { return false; }
-    std::fs::create_dir_all(file.parent().unwrap()).and_then(|()| std::fs::write(&file, new)).is_ok()
+    let there = std::fs::read_to_string(&file).is_ok_and(|old| old == new) || std::fs::create_dir_all(file.parent().unwrap()).and_then(|()| std::fs::write(&file, &new)).is_ok();
+    there && *KNOWN.lock().unwrap() != new
 }
 
 pub fn load() -> Theme {
