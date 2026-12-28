@@ -345,6 +345,8 @@ impl Window {
     pub fn redraw(&mut self) { self.dirty = true; self.redraw_popups(); }
     /// For an animation too short and small to start the GPU for.
     pub fn redraw_briefly(&mut self) { (self.dirty, self.brief) = (true, true); }
+    /// The same, but not before that time: a screen may show far more frames than a small movement takes.
+    pub fn redraw_briefly_in(&mut self, d: Duration) { self.brief = true; self.wake_after(d); }
     pub fn close(&mut self) { self.closed = true; }
     pub fn waker(&self) -> Waker { self.waker.clone() }
     pub fn mods(&self) -> Mods { self.seats.get(self.active).map(|s| s.2.mods).unwrap_or_default() }

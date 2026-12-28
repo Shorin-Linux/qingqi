@@ -257,6 +257,12 @@ fn stretch(p: &Pixels, q: &Quad, out: &mut [u32], x0: i32, py: f32, a: u32) {
     let (sx, sy) = (q.uv[2] / r[2], q.uv[3] / r[3]);
     let v = ((py - r[1]) * sy - 0.5).clamp(0.0, q.uv[3] - 1.0);
     let (up, down, fy) = (p.row(v as usize), p.row((v as usize + 1).min(p.h as usize - 1)), (v.fract() * 256.0) as u32);
+    // A slope has one colour for the whole row.
+    if p.w == 1 {
+        let c = between(pixel(up, 0), pixel(down, 0), fy);
+        if a == 256 && c >> 24 == 255 { out.fill(c); } else { for d in out { put(d, c); } }
+        return;
+    }
     for (i, d) in out.iter_mut().enumerate() {
         let u = ((x0 as f32 + i as f32 + 0.5 - r[0]) * sx - 0.5).clamp(0.0, q.uv[2] - 1.0);
         let (l, fx) = (u as usize, (u.fract() * 256.0) as u32);
@@ -338,6 +344,16 @@ fn draw(p: &Painter, q: &Quad, out: &mut [u32], width: usize, area: [i32; 4]) {
 #[cfg(test)]
 mod blend_tests {
     use super::*;
+    #[test]
+    fn a_slope_is_what_it_would_be_if_it_were_wider() {
+        let colours: Vec<[u8; 4]> = (0..7u8).map(|i| [i * 9, 200 - i * 20, 77, if i % 3 == 1 { 120 } else { 255 }]).collect();
+        let of = |w: u32| Pixels::apart(1, w, 7, colours.iter().flat_map(|c| c.repeat(w as usize)).collect());
+        let (one, more) = (of(1), of(3));
+        for y in 0..40 { for a in [256, 90] {
+            let draw = |p: &Pixels| { let mut out = vec![0xff30_4050u32; 20]; let q = Quad { rect: [2.0, 1.0, 20.0, 40.0], clip: [0.0; 4], uv: [0.0, 0.0, p.w as f32, 7.0], color: [255; 4], radius: 0.0, line: 0.0, kind: Kind::Apart, apart: 1 }; stretch(p, &q, &mut out, 2, y as f32 + 1.5, a); out };
+            assert_eq!(draw(&one), draw(&more), "{y} {a}");
+        } }
+    }
     #[test]
     fn mixing_two_channels_at_once_changes_nothing() {
         let slow = |d: u32, c: [u32; 4], a: u32| {
