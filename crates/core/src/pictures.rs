@@ -43,10 +43,10 @@ pub struct Pictures(mpsc::Sender<Want>);
 impl Pictures {
     pub fn new(done: impl Fn(Got) + Send + 'static) -> Self {
         // Not by its path: an update may have put another version there.
-        Self::with(|| { let mut c = Command::new("/proc/self/exe"); c.arg("--pictures"); c }, LIMIT, done)
+        Self::with(|| { let mut c = Command::new("/proc/self/exe"); c.arg("--pictures"); c }, |f| LIMIT * if bowu_core::remote::is_remote(f) { FAR } else { 1 }, done)
     }
-    /// With another helper, and as long as it may take for one.
-    pub fn with(helper: impl Fn() -> Command + Send + 'static, limit: Duration, done: impl Fn(Got) + Send + 'static) -> Self {
+    /// With another helper, and how long it may take for a file.
+    pub fn with(helper: impl Fn() -> Command + Send + 'static, limit: impl Fn(&Path) -> Duration + Send + 'static, done: impl Fn(Got) + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel::<Want>();
         std::thread::spawn(move || {
             while let Ok(first) = rx.recv() {
@@ -57,7 +57,7 @@ impl Pictures {
                 };
                 let (mut to, mut from) = (c.stdin.take().unwrap(), BufReader::new(Timed::new(c.stdout.take().unwrap())));
                 while let Some(w) = next.take() {
-                    from.get_mut().start(limit * if bowu_core::remote::is_remote(&w.file) { FAR } else { 1 }, w.stop.clone().map(|s| (s, GRACE)));
+                    from.get_mut().start(limit(&w.file), w.stop.clone().map(|s| (s, GRACE)));
                     let r = writeln!(to, "{} {} {} {}", w.px, w.high, w.mask as u8, hex(&w.file)).and_then(|()| answer(&mut from, w.mask));
                     let alive = r.is_ok();
                     let (pw, ph, full, data) = r.unwrap_or_default();
