@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 pub enum Needs {
     /// Reads files. It can't write or change any, start programs, or make a socket. Without Landlock it could still write.
     Nothing,
-    /// The same, but it has the sound devices and may reach the sound server. Before Linux with Landlock 9, it could reach
+    /// The same, but it may start programs. They're shut in with it.
+    Reader,
+    /// The same as the first, but it has the sound devices and may reach the sound server. Before Linux with Landlock 9, it could reach
     /// every other server on this machine that listens at a path too. Where there's no sound server, ALSA's mixer
     /// needs no more than the devices: its socket in /tmp is for kernels older than any of this.
     Sound,
@@ -22,6 +24,7 @@ pub enum Needs {
 }
 
 // From linux/landlock.h, with the version that brought each.
+const RUN: u64 = 1;
 const WRITE: u64 = 1 << 1;
 const READ: u64 = 1 << 2;
 const LIST: u64 = 1 << 3;
@@ -67,7 +70,7 @@ fn landlock(n: Needs) -> Option<()> {
             let rule = Rule { may: may & files, at: f.as_raw_fd() };
             if rule.may != 0 { libc::syscall(libc::SYS_landlock_add_rule, set.as_raw_fd(), 1, &rule, 0); }
         };
-        if files != 0 { allow(Path::new("/"), READ | LIST); }
+        if files != 0 { allow(Path::new("/"), READ | LIST | if n == Needs::Reader { RUN } else { 0 }); }
         if n == Needs::Sound {
             allow(Path::new("/dev/snd"), READ | LIST | WRITE | DEVICE);
             for p in servers(|k| std::env::var_os(k).map(PathBuf::from)) { allow(&p, SERVER); }
@@ -112,7 +115,8 @@ fn seccomp(n: Needs) {
     let mut v = vec![load(4), is(0xc000_003e, ON, NO), load(0), f(0x35, 0x4000_0000, NO, ON)];
     v.extend([libc::SYS_ptrace, libc::SYS_process_vm_readv, libc::SYS_process_vm_writev, libc::SYS_io_uring_setup, libc::SYS_bpf].map(|n| is(n, NO, ON)));
     if n != Needs::Programs {
-        v.extend([libc::SYS_execve, libc::SYS_execveat].iter().chain(&CHANGES).map(|n| is(*n, NO, ON)));
+        let runs: &[_] = if n == Needs::Reader { &[] } else { &[libc::SYS_execve, libc::SYS_execveat] };
+        v.extend(runs.iter().chain(&CHANGES).map(|n| is(*n, NO, ON)));
         // Opening may cut a file off too. The newer call keeps its flags where they can't be read, and everyone knows the older one.
         let cuts = |n| f(0x45, n, NO, YES);
         v.extend([is(libc::SYS_open, ON, 2), arg(1), cuts(libc::O_TRUNC as u32), is(libc::SYS_openat, ON, 2), arg(2), cuts(libc::O_TRUNC as u32), is(libc::SYS_openat2, GONE, ON)]);
@@ -120,7 +124,7 @@ fn seccomp(n: Needs) {
         v.extend([is(libc::SYS_ioctl, ON, 3), arg(1), is(0x4008_6602, NO, ON), is(0x401c_5820, NO, YES)]);
     }
     match n {
-        Needs::Nothing => v.push(is(libc::SYS_socket, NO, YES)),
+        Needs::Nothing | Needs::Reader => v.push(is(libc::SYS_socket, NO, YES)),
         Needs::Sound => v.extend([is(libc::SYS_socket, ON, YES), arg(0), is(libc::AF_UNIX.into(), YES, NO)]),
         // They set up a network of their own that leads nowhere, which takes the second kind. Others may lead out in ways of their own.
         Needs::Programs => v.extend([is(libc::SYS_socket, ON, YES), arg(0), is(libc::AF_UNIX.into(), YES, ON), is(libc::AF_NETLINK.into(), YES, NO)]),
@@ -168,6 +172,7 @@ mod tests {
     fn helpers_are_shut_in() {
         let v = version();
         assert_eq!(can(Needs::Nothing), [v < 1, false, false, false]);
+        assert_eq!(can(Needs::Reader), [v < 1, true, false, false]);
         assert_eq!(can(Needs::Sound), [v < 1, false, v < 9, false]);
         let old = std::fs::metadata("/usr/bin/bwrap").is_ok_and(|m| m.mode() & 0o4000 != 0);
         assert_eq!(can(Needs::Programs), [true, true, true, old]);
@@ -180,7 +185,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let d = std::env::temp_dir().join(format!("bowu-keep-{}", std::process::id()));
         std::fs::create_dir(&d).unwrap();
-        for n in [Needs::Nothing, Needs::Sound, Needs::Programs] {
+        for n in [Needs::Nothing, Needs::Reader, Needs::Sound, Needs::Programs] {
             let f = d.join(format!("{n:?}"));
             std::fs::write(&f, "words").unwrap();
             let state = |f: &Path| { let m = f.metadata().unwrap(); (std::fs::read(f).unwrap(), m.mode(), m.mtime()) };
@@ -206,7 +211,7 @@ mod tests {
             }).join().unwrap();
             assert_eq!(state(&f), before);
             if n == Needs::Programs && std::fs::metadata("/usr/bin/bwrap").is_ok_and(|m| m.mode() & 0o4000 != 0) { continue; }
-            assert_eq!(kinds, [n != Needs::Nothing, n == Needs::Programs, false, false, false, false]);
+            assert_eq!(kinds, [!matches!(n, Needs::Nothing | Needs::Reader), n == Needs::Programs, false, false, false, false]);
         }
         std::fs::remove_dir_all(&d).unwrap();
     }

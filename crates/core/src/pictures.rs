@@ -57,7 +57,7 @@ impl Pictures {
                 };
                 let (mut to, mut from) = (c.stdin.take().unwrap(), BufReader::new(Timed::new(c.stdout.take().unwrap())));
                 while let Some(w) = next.take() {
-                    from.get_mut().start(limit * if bowu_core::remote::is_remote(&w.file) { FAR } else { 1 }, w.stop.clone());
+                    from.get_mut().start(limit * if bowu_core::remote::is_remote(&w.file) { FAR } else { 1 }, w.stop.clone().map(|s| (s, GRACE)));
                     let r = writeln!(to, "{} {} {} {}", w.px, w.high, w.mask as u8, hex(&w.file)).and_then(|()| answer(&mut from, w.mask));
                     let alive = r.is_ok();
                     let (pw, ph, full, data) = r.unwrap_or_default();
@@ -81,7 +81,8 @@ impl Pictures {
 pub struct Timed { from: ChildStdout, end: Instant, stop: Option<(Arc<AtomicBool>, Instant)> }
 impl Timed {
     pub fn new(from: ChildStdout) -> Self { Timed { from, end: Instant::now(), stop: None } }
-    pub fn start(&mut self, limit: Duration, stop: Option<Arc<AtomicBool>>) { let now = Instant::now(); (self.end, self.stop) = (now + limit, stop.map(|s| (s, now + GRACE))); }
+    /// With what's set once nobody wants it any more, and how long it may go on even then.
+    pub fn start(&mut self, limit: Duration, stop: Option<(Arc<AtomicBool>, Duration)>) { let now = Instant::now(); (self.end, self.stop) = (now + limit, stop.map(|(s, t)| (s, now + t))); }
 }
 impl Read for Timed {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
