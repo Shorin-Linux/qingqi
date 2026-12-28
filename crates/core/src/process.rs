@@ -8,6 +8,31 @@ use std::time::Duration;
 
 use crate::ops::Progress;
 
+/// As much of a line is passed on. There are programs that never end theirs.
+const LINE: usize = 1 << 16;
+
+/// Reads to the end, with `line` for each line. Returns the end of it all.
+fn lines(mut r: impl Read, line: &impl Fn(&str)) -> String {
+    // Where the line begins, how far it's been searched for its end, and whether it was too long and has been passed on already.
+    let (mut all, mut b, mut from, mut seen, mut long) = (Vec::new(), [0u8; 8192], 0, 0, false);
+    while let Ok(n) = r.read(&mut b) && n > 0 {
+        all.extend_from_slice(&b[..n]);
+        while let Some(i) = all[seen..].iter().position(|b| *b == b'\n' || *b == b'\r') {
+            let end = seen + i;
+            if !long { line(&String::from_utf8_lossy(&all[from..end.min(from + LINE)])); }
+            (from, seen, long) = (end + 1, end + 1, false);
+        }
+        seen = all.len();
+        if !long && seen - from > LINE { line(&String::from_utf8_lossy(&all[from..from + LINE])); long = true; }
+        if all.len() > 1 << 18 {
+            let cut = if long { all.len() - LINE } else { from.min(all.len() - LINE) };
+            all.drain(..cut);
+            (from, seen) = (from.saturating_sub(cut), seen - cut);
+        }
+    }
+    String::from_utf8_lossy(&all).into_owned()
+}
+
 /// Runs `c` to its end, or until the job is cancelled. `tick` runs now and then with its process id,
 /// `line` for each line it prints. Returns whether it succeeded and the end of what it printed.
 pub fn run(c: &mut Command, input: &str, p: &Progress, tick: impl Fn(u32), line: impl Fn(&str) + Sync) -> io::Result<(bool, String)> {
@@ -15,18 +40,9 @@ pub fn run(c: &mut Command, input: &str, p: &Progress, tick: impl Fn(u32), line:
     let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| io::Error::new(e.kind(), format!("{}：{e}", c.get_program().to_string_lossy())))?;
     if let Some(mut i) = child.stdin.take() { i.write_all(input.as_bytes()).ok(); }
     let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    let read = |mut r: Box<dyn Read + Send>| {
-        let (mut all, mut b, mut from) = (Vec::new(), [0u8; 8192], 0);
-        while let Ok(n) = r.read(&mut b) && n > 0 {
-            all.extend_from_slice(&b[..n]);
-            while let Some(i) = all[from..].iter().position(|b| *b == b'\n' || *b == b'\r') { line(&String::from_utf8_lossy(&all[from..from + i])); from += i + 1; }
-            if all.len() > 1 << 18 { let cut = from.min(all.len() - (1 << 16)); all.drain(..cut); from -= cut; }
-        }
-        String::from_utf8_lossy(&all).into_owned()
-    };
     std::thread::scope(|s| {
-        let read = &read;
-        let (a, b) = (s.spawn(move || read(Box::new(out))), s.spawn(move || read(Box::new(err))));
+        let line = &line;
+        let (a, b) = (s.spawn(move || lines(out, line)), s.spawn(move || lines(err, line)));
         let mut wait = 2;
         let status = loop {
             if let Some(st) = child.try_wait()? { break st; }
@@ -89,5 +105,37 @@ impl Drop for TempDir {
         }
         open(&self.0);
         std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// Gives as many bytes at a time as it's told.
+    struct Bits<'a>(&'a [u8], usize);
+    impl Read for Bits<'_> { fn read(&mut self, b: &mut [u8]) -> io::Result<usize> { let n = self.1.min(self.0.len()).min(b.len()); b[..n].copy_from_slice(&self.0[..n]); self.0 = &self.0[n..]; Ok(n) } }
+    fn all(b: &[u8], step: usize) -> (Vec<String>, String) { let v = RefCell::new(vec![]); let t = lines(Bits(b, step), &|l: &str| v.borrow_mut().push(l.to_owned())); (v.into_inner(), t) }
+
+    #[test]
+    fn what_programs_usually_print() {
+        let t = "first\n 10%\r 20%\r100%\r\n\n中文\nnot ended";
+        for step in [1, 2, 3, 7, 8192] { assert_eq!(all(t.as_bytes(), step), (["first", " 10%", " 20%", "100%", "", "", "中文"].map(String::from).to_vec(), t.to_owned()), "{step}"); }
+        // Every line of a lot of them, but only the end of the text.
+        let t: String = (0..60000).map(|i| format!("line {i}\n")).collect();
+        let (v, end) = all(t.as_bytes(), 8192);
+        assert!(v.len() == 60000 && v[59999] == "line 59999" && t.ends_with(&end) && end.len() >= LINE && end.len() <= (1 << 18) + 8192);
+    }
+    #[test]
+    fn a_line_that_never_ends() {
+        let mut t = b"before\n".to_vec();
+        t.resize(20 << 20, b'x');
+        let (v, end) = all(&t, 8192);
+        assert!(v.len() == 2 && v[1].len() == LINE && end.len() <= (1 << 18) + 8192, "{} {}", v.len(), end.len());
+        // What comes after it is as always.
+        t.extend_from_slice(b"\nafter\r");
+        let (v, end) = all(&t, 8192);
+        assert!(v.len() == 3 && v[2] == "after" && end.ends_with("x\nafter\r"));
     }
 }
