@@ -1,5 +1,11 @@
 //! A line of text being edited.
 
+use crate::keys::{Key, Mods};
+
+/// What came of a key: nothing, another place of the caret, another text, or what the clipboard is to get or give.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Did { No, Moved, Typed, Copy(String), Cut(String), Paste }
+
 #[derive(Clone, Debug, Default)]
 pub struct TextEdit { pub text: String, pub focused: bool, pub secret: bool, /** Where the selection starts, and the caret, in bytes. */ pub sel: (usize, usize), /** What an input method is composing, shown at the caret. */ pub preedit: String, past: Vec<(String, usize)>, future: Vec<(String, usize)> }
 
@@ -59,6 +65,29 @@ impl TextEdit {
     pub fn go(&mut self, to: usize, extend: bool) { let to = self.near(to); self.sel = (if extend { self.sel.0 } else { to }, to); }
     pub fn erase(&mut self, right: bool, word: bool) { if self.range().is_empty() { self.sel.0 = self.step(right, word); } self.insert(""); }
 
+    /// What a key does in any text field. Enter, Escape, Tab and the like are the program's.
+    pub fn press(&mut self, k: &Key, m: Mods) -> Did {
+        let old = self.text.len();
+        match k {
+            Key::Text(t) if !m.alt && !m.logo => { self.insert(t); return Did::Typed; }
+            Key::Left | Key::Right if !m.alt => {
+                let right = *k == Key::Right;
+                let to = if !m.shift && !self.range().is_empty() { if right { self.range().end } else { self.range().start } } else { self.step(right, m.ctrl) };
+                self.go(to, m.shift);
+            }
+            Key::Home | Key::End if !m.alt => { let to = if *k == Key::End { self.text.len() } else { 0 }; self.go(to, m.shift); }
+            Key::Backspace | Key::Delete => self.erase(*k == Key::Delete, m.ctrl),
+            Key::Command('a') => self.set_selection(0, self.text.len()),
+            Key::Command('c') => return Did::Copy(self.selected().into()),
+            Key::Command('x') => { let s = self.selected().to_owned(); if !s.is_empty() { self.insert(""); } return Did::Cut(s); }
+            Key::Command('v') => return Did::Paste,
+            Key::Command('z') => { self.undo(!m.shift); return Did::Typed; }
+            Key::Command('y') => { self.undo(false); return Did::Typed; }
+            _ => return Did::No,
+        }
+        if self.text.len() == old { Did::Moved } else { Did::Typed }
+    }
+
     /// The text as drawn, and where the caret is in it.
     pub fn shown(&self) -> (String, usize) {
         if self.secret { let dots = |s: &str| "•".repeat(s.chars().count()); return (dots(&self.text) + &dots(&self.preedit), (self.text[..self.sel.1].chars().count() + self.preedit.chars().count()) * 3); }
@@ -90,6 +119,17 @@ mod tests {
         e.undo(false);
         e.erase(false, true);
         assert_eq!(e.text, "新 .txt");
+    }
+    #[test]
+    fn keys_in_a_field() {
+        let mut e = TextEdit::new("one two");
+        let (none, shift) = (Mods::default(), Mods { shift: true, ..Mods::default() });
+        assert_eq!((e.press(&Key::Home, shift), e.press(&Key::Command('c'), none)), (Did::Moved, Did::Copy("one two".into())));
+        assert_eq!((e.press(&Key::Right, none), e.sel), (Did::Moved, (7, 7)));
+        assert_eq!((e.press(&Key::Text("!".into()), none), e.press(&Key::Backspace, none), &*e.text), (Did::Typed, Did::Typed, "one two"));
+        assert_eq!((e.press(&Key::Command('a'), none), e.press(&Key::Command('x'), none), &*e.text), (Did::Moved, Did::Cut("one two".into()), ""));
+        assert_eq!((e.press(&Key::Command('z'), none), &*e.text), (Did::Typed, "one two"));
+        assert_eq!((e.press(&Key::Enter, none), e.press(&Key::Text("x".into()), Mods { alt: true, ..none })), (Did::No, Did::No));
     }
     #[test]
     fn passwords_stay_hidden() {
