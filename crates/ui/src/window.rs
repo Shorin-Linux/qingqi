@@ -17,12 +17,14 @@ use wayland_protocols::wp::text_input::zv3::client::{zwp_text_input_manager_v3::
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1};
 use wayland_protocols::xdg::foreign::zv2::client::{zxdg_imported_v2::ZxdgImportedV2, zxdg_importer_v2::ZxdgImporterV2};
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{xdg_positioner::XdgPositioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::gpu::Gpu;
 use crate::keys::{Key, Keymap, Mods};
 use crate::paint::{Painter, Quad};
 
+mod popup;
+pub use popup::{AROUND, Popup, Side};
 pub use wp_cursor_shape_device_v1::Shape as Cursor;
 pub type Formats = Vec<(String, Vec<u8>)>;
 
@@ -43,6 +45,7 @@ pub enum Event {
     Dropped { uris: String, x: f32, y: f32 },
     /** Our own drag is over. */ DragEnd,
     /** The answer to `Window::read`. */ Data(u64, Option<Vec<u8>>),
+    /** The compositor closed this popup, and those on it. */ Dismissed(u64),
     Close,
 }
 
@@ -50,6 +53,10 @@ pub trait Program {
     fn event(&mut self, e: Event, w: &mut Window);
     /// Describes the frame, in pixels. `scale` is pixels per point.
     fn draw(&mut self, p: &mut Painter, w: &mut Window, size: (f32, f32), scale: f32);
+    /// What's to be open over the window, each on the one before it.
+    fn popups(&mut self) -> Vec<Popup> { vec![] }
+    /// Describes one of them. `place` is where it ended up from the window's corner, in points, maybe lower than asked for. It's drawn `AROUND` from the painter's.
+    fn draw_popup(&mut self, _: u64, _: &mut Painter, _: &mut Window, _place: [f32; 4], _scale: f32) {}
     /// Paints what follows the pointer during a drag. Says how big that is, and where it starts from the pointer, in points.
     fn drag_image(&mut self, _: &mut Painter, _: f32) -> [f32; 4] { [0.0; 4] }
     /// Nothing has happened for a while, and the graphics driver is gone.
@@ -72,7 +79,7 @@ struct Seat {
     pointer: Option<wl_pointer::WlPointer>, shape: Option<WpCursorShapeDeviceV1>, keyboard: Option<wl_keyboard::WlKeyboard>,
     device: Option<wl_data_device::WlDataDevice>, input: Option<ZwpTextInputV3>,
     keymap: Option<Keymap>, mods: Mods,
-    at: (f32, f32), enter: u32, /** Serial of the last press, for a drag. */ press: u32, /** Serial of the last input, for the clipboard. */ serial: u32,
+    at: (f32, f32), enter: u32, /** Serial of the last press, for a drag. */ press: u32, /** Serial of the last input, for the clipboard. */ serial: u32, /** Of the last button or key pressed, for a menu. */ pressed: u32, /** Which popup the pointer is on. */ on: Option<wl_surface::WlSurface>,
     axis: (f32, f32), wheel: bool, stop: bool,
     /** The key held down, when it comes again, and whether it has. */ repeat: Option<(u32, Instant, bool)>, rate: (u32, u32),
     composing: bool, pre: String, commit: Option<String>, erase: (u32, u32),
@@ -84,7 +91,8 @@ struct Buffer { wl: wl_buffer::WlBuffer, fd: OwnedFd, size: (u32, u32), busy: bo
 
 pub struct Window {
     conn: Connection, q: QueueHandle<Window>, globals: GlobalList,
-    surface: wl_surface::WlSurface, view: Option<WpViewport>, top: xdg_toplevel::XdgToplevel,
+    surface: wl_surface::WlSurface, view: Option<WpViewport>, top: xdg_toplevel::XdgToplevel, shell: xdg_wm_base::XdgWmBase, xdg: xdg_surface::XdgSurface,
+    popups: Vec<popup::Open>, /** Something about the popups changed. */ light: bool,
     seats: Vec<(u32, wl_seat::WlSeat, Seat)>, active: usize,
     size: (i32, i32), scale: u32, configured: bool, /** The compositor waits for a commit. */ acked: bool, dirty: bool, brief: bool, waiting: bool, closed: bool,
     buffers: Vec<Buffer>,
@@ -106,7 +114,7 @@ const LONG_REST: Duration = Duration::from_secs(10);
 const HIDDEN: Duration = Duration::from_millis(500);
 
 macro_rules! quiet { ($($t:ty),* $(,)?) => { $(impl Dispatch<$t, ()> for Window { fn event(_: &mut Self, _: &$t, _: <$t as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} })* } }
-quiet!(wl_compositor::WlCompositor, wl_surface::WlSurface, wl_shm::WlShm, wl_shm_pool::WlShmPool, WpViewporter, WpViewport, WpFractionalScaleManagerV1, wl_data_device_manager::WlDataDeviceManager, WpCursorShapeManagerV1, WpCursorShapeDeviceV1, ZwpTextInputManagerV3, ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ZxdgImporterV2, ZxdgImportedV2);
+quiet!(wl_compositor::WlCompositor, wl_surface::WlSurface, wl_region::WlRegion, XdgPositioner, wl_shm::WlShm, wl_shm_pool::WlShmPool, WpViewporter, WpViewport, WpFractionalScaleManagerV1, wl_data_device_manager::WlDataDeviceManager, WpCursorShapeManagerV1, WpCursorShapeDeviceV1, ZwpTextInputManagerV3, ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ZxdgImporterV2, ZxdgImportedV2);
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Window {
     fn event(s: &mut Self, r: &wl_registry::WlRegistry, e: wl_registry::Event, _: &GlobalListContents, _: &Connection, q: &QueueHandle<Self>) {
@@ -125,7 +133,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
     }
 }
 impl Dispatch<wl_callback::WlCallback, ()> for Window { fn event(s: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if s.is_hidden() { s.events.push(Event::Wake); } s.waiting = false; } }
-impl Dispatch<wl_buffer::WlBuffer, ()> for Window { fn event(s: &mut Self, b: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let Some(x) = s.buffers.iter_mut().find(|x| x.wl == *b) { x.busy = false; } } }
+impl Dispatch<wl_buffer::WlBuffer, ()> for Window { fn event(s: &mut Self, b: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let Some(x) = s.buffers.iter_mut().chain(s.popups.iter_mut().flat_map(|o| &mut o.buffers)).find(|x| x.wl == *b) { x.busy = false; } } }
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Window { fn event(s: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let wp_fractional_scale_v1::Event::PreferredScale { scale } = e { s.scale = scale; s.dirty = true; } } }
 
 impl Dispatch<wl_seat::WlSeat, u32> for Window {
@@ -143,16 +151,19 @@ impl Dispatch<wl_pointer::WlPointer, u32> for Window {
     fn event(s: &mut Self, _: &wl_pointer::WlPointer, e: wl_pointer::Event, name: &u32, _: &Connection, _: &QueueHandle<Self>) {
         use wl_pointer::Event as E;
         let Some(i) = s.seat(*name) else { return };
+        // Places on a popup count from the window's corner too.
+        if let E::Enter { surface, .. } = &e { s.seats[i].2.on = (!s.popups.is_empty() && *surface != s.surface).then(|| surface.clone()); }
+        let from = s.seats[i].2.on.as_ref().map_or((0.0, 0.0), |o| s.origin(o));
         let (cursor, t) = (s.cursor, &mut s.seats[i].2);
         match e {
-            E::Enter { serial, surface_x, surface_y, .. } => { (t.enter, t.at) = (serial, (surface_x as f32, surface_y as f32)); if let Some(d) = &t.shape { d.set_shape(serial, cursor); } s.events.push(Event::Motion(surface_x as f32, surface_y as f32)); }
+            E::Enter { serial, surface_x, surface_y, .. } => { let (surface_x, surface_y) = (from.0 as f64 + surface_x, from.1 as f64 + surface_y); (t.enter, t.at) = (serial, (surface_x as f32, surface_y as f32)); if let Some(d) = &t.shape { d.set_shape(serial, cursor); } s.events.push(Event::Motion(surface_x as f32, surface_y as f32)); }
             E::Leave { .. } => {
                 // A drag takes the pointer away, and niri puts the arrow back then.
                 if s.dragging.is_some() && let Some(d) = &t.shape { d.set_shape(t.enter, Cursor::Grabbing); }
                 s.events.push(Event::Leave);
             }
             E::Motion { surface_x, surface_y, .. } => {
-                t.at = (surface_x as f32, surface_y as f32);
+                t.at = (from.0 + surface_x as f32, from.1 + surface_y as f32);
                 // Only the newest place matters.
                 if let Some(Event::Motion(x, y)) = s.events.last_mut() { (*x, *y) = t.at; } else { s.events.push(Event::Motion(t.at.0, t.at.1)); }
             }
@@ -161,7 +172,7 @@ impl Dispatch<wl_pointer::WlPointer, u32> for Window {
                 let (x, y) = t.at;
                 t.serial = serial;
                 if state == WEnum::Value(wl_pointer::ButtonState::Pressed) {
-                    t.press = serial;
+                    (t.press, t.pressed) = (serial, serial);
                     s.active = i;
                     let (when, at, b, n) = s.click;
                     let clicks = if b == button && when.elapsed() < Duration::from_millis(400) && (at.0 - x).abs() < 5.0 && (at.1 - y).abs() < 5.0 { n + 1 } else { 1 };
@@ -196,6 +207,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, u32> for Window {
                 t.serial = serial;
                 s.active = i;
                 if state == WEnum::Value(wl_keyboard::KeyState::Released) { if t.repeat.take_if(|r| r.0 == key).is_some() { s.events.push(Event::Released); } return; }
+                t.pressed = serial;
                 let m = t.mods;
                 let Some(k) = &mut t.keymap else { return };
                 if t.rate.0 > 0 && k.repeats(key) { t.repeat = Some((key, Instant::now() + Duration::from_millis(t.rate.1.into()), false)); }
@@ -317,7 +329,7 @@ impl Window {
 
     /// Nobody has seen the last frame for a while: another workspace, or covered.
     pub fn is_hidden(&self) -> bool { self.waiting && self.began.is_some_and(|t| t.elapsed() > HIDDEN) }
-    pub fn redraw(&mut self) { self.dirty = true; }
+    pub fn redraw(&mut self) { self.dirty = true; self.redraw_popups(); }
     /// For an animation too short and small to start the GPU for.
     pub fn redraw_briefly(&mut self) { (self.dirty, self.brief) = (true, true); }
     pub fn close(&mut self) { self.closed = true; }
@@ -590,7 +602,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let waker = Waker(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
     let (sent, inbox) = mpsc::channel();
     let mut w = Window {
-        conn: conn.clone(), q: q.clone(), globals, surface, view, top, seats: vec![], active: 0, size, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
+        conn: conn.clone(), q: q.clone(), globals, surface, view, top, shell: base, xdg: xs, popups: vec![], light: false, seats: vec![], active: 0, size, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
         gpu: None, coming: None, no_gpu: std::env::var_os("BOWU_CPU").is_some(), streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], waker, timer: None, sent, inbox, next: 0,
         click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, ghost: None,
     };
@@ -611,7 +623,9 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
         while let Ok(x) = w.inbox.try_recv() { w.events.push(x); }
         if !w.events.is_empty() { for x in std::mem::take(&mut w.events) { app.event(x, &mut w); } continue; }
         if w.dirty { w.draw_ghost(&mut app, &mut p); }
+        if (w.dirty || w.light) && w.configured { w.sync_popups(&mut app); w.draw_popups(&mut app, &mut p); if !w.popups.is_empty() { conn.flush().ok(); } }
         if w.dirty && w.configured && !w.waiting { w.draw(&mut app, &mut p); }
+        if w.light { continue; }
         let resting = !w.idle && w.coming.is_none() && w.configured;
         let rest = if w.heavy { REST } else { LONG_REST };
         if resting && w.last.elapsed() >= rest { w.rest(&mut app, &mut p); }
@@ -624,6 +638,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
         if f[0].revents != 0 { if let Err(x) = guard.read() && !matches!(&x, wayland_client::backend::WaylandError::Io(i) if i.kind() == std::io::ErrorKind::WouldBlock) { return Err(e(&x)); } } else { drop(guard); }
         if f[1].revents != 0 { let mut n = 0u64; unsafe { libc::read(w.waker.0.as_raw_fd(), (&raw mut n).cast(), 8); } if w.coming.is_some() { w.dirty = true; } w.events.push(Event::Wake); }
     }
+    w.close_popups(0);
     if let Some(r) = w.coming.take() { r.recv().ok(); }
     w.gpu = None;
     Ok(())
