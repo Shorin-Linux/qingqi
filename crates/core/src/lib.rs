@@ -4,6 +4,7 @@ pub mod actions;
 pub mod apps;
 pub mod archive;
 pub mod custom;
+mod disk;
 pub mod drives;
 pub mod icons;
 pub mod list;
