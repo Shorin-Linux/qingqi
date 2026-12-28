@@ -62,7 +62,7 @@ impl Pixels {
         Pixels { id, w, h, mask: false, data: data.into(), apart: Some(Apart { row: w, solid }) }
     }
     /// The bytes of a row, if they're there.
-    pub(crate) fn row(&self, y: usize) -> &[u8] {
+    pub fn row(&self, y: usize) -> &[u8] {
         let row = self.apart.map_or(self.w, |a| a.row) as usize * 4;
         self.data.get(y * row..y * row + self.w as usize * 4).unwrap_or_default()
     }

@@ -57,7 +57,7 @@ impl Pictures {
                 };
                 let (mut to, mut from) = (c.stdin.take().unwrap(), BufReader::new(Timed::new(c.stdout.take().unwrap())));
                 while let Some(w) = next.take() {
-                    from.get_mut().start(limit * if bowu_core::remote::is_remote(&w.file) { FAR } else { 1 }, w.stop.clone());
+                    from.get_mut().start(limit * if bowu_core::remote::is_remote(&w.file) { FAR } else { 1 }, w.stop.clone().map(|s| (s, GRACE)));
                     let r = writeln!(to, "{} {} {} {}", w.px, w.high, w.mask as u8, hex(&w.file)).and_then(|()| answer(&mut from, w.mask));
                     let alive = r.is_ok();
                     let (pw, ph, full, data) = r.unwrap_or_default();
@@ -81,7 +81,8 @@ impl Pictures {
 pub struct Timed { from: ChildStdout, end: Instant, stop: Option<(Arc<AtomicBool>, Instant)> }
 impl Timed {
     pub fn new(from: ChildStdout) -> Self { Timed { from, end: Instant::now(), stop: None } }
-    pub fn start(&mut self, limit: Duration, stop: Option<Arc<AtomicBool>>) { let now = Instant::now(); (self.end, self.stop) = (now + limit, stop.map(|s| (s, now + GRACE))); }
+    /// With what's set once nobody wants it any more, and how long it may go on even then.
+    pub fn start(&mut self, limit: Duration, stop: Option<(Arc<AtomicBool>, Duration)>) { let now = Instant::now(); (self.end, self.stop) = (now + limit, stop.map(|(s, t)| (s, now + t))); }
 }
 impl Read for Timed {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
@@ -206,7 +207,47 @@ pub unsafe fn surface(c: &Lib, s: P, w: u32, h: u32) -> Option<Vec<u8>> {
     }
 }
 
+/// The size of a picture of `full` where it may be `px` wide and `high` high. Small pictures aren't blown up.
+pub fn fit(full: (u32, u32), px: u32, high: u32) -> (u32, u32) {
+    let (w, h) = (full.0.max(1) as f64, full.1.max(1) as f64);
+    let k = (px as f64 / w).min(high as f64 / h).min(1.0);
+    ((w * k).round().max(1.0) as u32, (h * k).round().max(1.0) as u32)
+}
+
+/// A preview from the cache. gdk-pixbuf may start a program for each picture, which takes ten times as long as reading one,
+/// and a folder full of them has to change its size at once.
+fn preview(path: &CStr, px: u32, high: u32) -> Option<Drawn> {
+    /// libpng's `png_image`.
+    #[repr(C)]
+    struct Image { opaque: P, version: u32, w: u32, h: u32, format: u32, flags: u32, colours: u32, failed: u32, message: [u8; 64] }
+    const RGBA: u32 = 3;
+    let (l, p, g) = (Lib::open(c"libpng16.so.16")?, Lib::open(c"libgdk_pixbuf-2.0.so.0")?, Lib::open(c"libgobject-2.0.so.0")?);
+    // SAFETY: the types are those in libpng's and gdk-pixbuf's headers, and the bytes outlive what's made of them.
+    unsafe {
+        let mut i = Image { opaque: null_mut(), version: 1, w: 0, h: 0, format: 0, flags: 0, colours: 0, failed: 0, message: [0; 64] };
+        let begin = l.get::<unsafe extern "C" fn(&mut Image, *const c_char) -> c_int>(c"png_image_begin_read_from_file")?;
+        let finish = l.get::<unsafe extern "C" fn(&mut Image, P, *mut u8, c_int, P) -> c_int>(c"png_image_finish_read")?;
+        let free = l.get::<unsafe extern "C" fn(&mut Image)>(c"png_image_free")?;
+        if begin(&mut i, path.as_ptr()) == 0 { return None; }
+        if i.w.max(i.h) > 2048 { free(&mut i); return None; }
+        i.format = RGBA;
+        let mut d = vec![0u8; i.w as usize * i.h as usize * 4];
+        if finish(&mut i, null_mut(), d.as_mut_ptr(), 0, null_mut()) == 0 { return None; }
+        let b = call!(p, c"gdk_pixbuf_new_from_data", (*const u8, c_int, c_int, c_int, c_int, c_int, c_int, P, P) -> P, d.as_ptr(), 0, 1, 8, i.w as c_int, i.h as c_int, i.w as c_int * 4, null_mut(), null_mut());
+        if b.is_null() { return None; }
+        let (w, h) = fit((i.w, i.h), px, high);
+        const BILINEAR: c_int = 2;
+        let t = if (w, h) == (i.w, i.h) { null_mut() } else { call!(p, c"gdk_pixbuf_scale_simple", (P, c_int, c_int, c_int) -> P, b, w as c_int, h as c_int, BILINEAR) };
+        let out = bytes(&p, if t.is_null() { b } else { t });
+        if !t.is_null() { call!(g, c"g_object_unref", (P), t); }
+        call!(g, c"g_object_unref", (P), b);
+        let (w, h, out) = out?;
+        Some((w, h, (i.w, i.h), out))
+    }
+}
+
 fn read(path: &CStr, px: u32, high: u32) -> Option<Drawn> {
+    if path.to_bytes().ends_with(b".png") && path.to_bytes().windows(12).any(|w| w == b"/thumbnails/") && let Some(d) = preview(path, px, high) { return Some(d); }
     let (p, g) = (Lib::open(c"libgdk_pixbuf-2.0.so.0")?, Lib::open(c"libgobject-2.0.so.0")?);
     // SAFETY: as above, for gdk-pixbuf.
     unsafe {
