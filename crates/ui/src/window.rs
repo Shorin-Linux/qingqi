@@ -94,7 +94,7 @@ pub struct Window {
     surface: wl_surface::WlSurface, view: Option<WpViewport>, top: xdg_toplevel::XdgToplevel, shell: xdg_wm_base::XdgWmBase, xdg: xdg_surface::XdgSurface,
     popups: Vec<popup::Open>, /** Something about the popups changed. */ light: bool,
     seats: Vec<(u32, wl_seat::WlSeat, Seat)>, active: usize,
-    size: (i32, i32), scale: u32, configured: bool, /** The compositor waits for a commit. */ acked: bool, dirty: bool, brief: bool, waiting: bool, closed: bool,
+    size: (i32, i32), /** Only the program changes the size. */ fixed: bool, scale: u32, configured: bool, /** The compositor waits for a commit. */ acked: bool, dirty: bool, brief: bool, waiting: bool, closed: bool,
     buffers: Vec<Buffer>,
     gpu: Option<Gpu>, coming: Option<mpsc::Receiver<Result<Gpu, String>>>, no_gpu: bool, /** Recent frames, to tell movement from a single change. */ streak: u32, last: Instant, idle: bool, /** What's on screen: its parts, the atlas they refer to and the size. */ shown: (Vec<Quad>, u32, (u32, u32)), /** The driver was in use, or this is the start, so there's much to give back. */ heavy: bool, began: Option<Instant>,
     events: Vec<Event>, waker: Waker, timer: Option<Instant>, sent: mpsc::Sender<Event>, inbox: mpsc::Receiver<Event>, next: u64,
@@ -129,7 +129,12 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Window { fn event(_: &mut Self, b:
 impl Dispatch<xdg_surface::XdgSurface, ()> for Window { fn event(s: &mut Self, x: &xdg_surface::XdgSurface, e: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let xdg_surface::Event::Configure { serial } = e { x.ack_configure(serial); (s.configured, s.acked) = (true, true); s.dirty = true; } } }
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
     fn event(s: &mut Self, _: &xdg_toplevel::XdgToplevel, e: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        match e { xdg_toplevel::Event::Close => s.events.push(Event::Close), xdg_toplevel::Event::Configure { width, height, .. } if width > 0 && height > 0 => s.size = (width, height), _ => {} }
+        match e {
+            xdg_toplevel::Event::Close => s.events.push(Event::Close),
+            // One with a size of its own keeps it unless it's maximized, tiled or the like. Being resized (3), active (4) or out of sight (9) isn't.
+            xdg_toplevel::Event::Configure { width, height, states } if width > 0 && height > 0 && (!s.fixed || states.chunks_exact(4).any(|b| !matches!(u32::from_ne_bytes([b[0], b[1], b[2], b[3]]), 3 | 4 | 9))) => s.size = (width, height),
+            _ => {}
+        }
     }
 }
 impl Dispatch<wl_callback::WlCallback, ()> for Window { fn event(s: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if s.is_hidden() { s.events.push(Event::Wake); } s.waiting = false; } }
@@ -339,6 +344,8 @@ impl Window {
     pub fn is_repeat(&self) -> bool { self.seats.get(self.active).is_some_and(|s| s.2.repeat.is_some_and(|r| r.2)) }
     /// Whether a key that would come again is down.
     pub fn is_held(&self) -> bool { self.seats.iter().any(|s| s.2.repeat.is_some()) }
+    /// Another size for a window that started with its smallest one, which nobody else can change.
+    pub fn resize(&mut self, w: i32, h: i32) { if self.fixed && self.size != (w, h) { self.top.set_min_size(w, h); self.top.set_max_size(w, h); self.size = (w, h); self.redraw(); } }
     pub fn set_title(&self, t: &str) { self.top.set_title(t.into()); }
     /// Sends `Event::Timer`, sooner if something already asked for that.
     pub fn wake_after(&mut self, d: Duration) { let t = Instant::now() + d; self.timer = Some(self.timer.map_or(t, |o| o.min(t))); }
@@ -576,7 +583,7 @@ fn changed(old: &(Vec<Quad>, u32, (u32, u32)), p: &Painter, size: (u32, u32)) ->
 impl Drop for Buffer { fn drop(&mut self) { self.wl.destroy(); } }
 
 /// Opens the window and runs until it's closed. `parent` is another program's window it belongs to, as
-/// that program exported it.
+/// that program exported it. If `size` is also the smallest, only `Window::resize` changes it.
 pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, i32), min: (i32, i32), family: &str, make: impl FnOnce(&mut Window) -> A) -> Result<(), String> {
     let e = |x: &dyn std::fmt::Display| x.to_string();
     let fonts = std::thread::spawn(crate::font::prepare);
@@ -593,6 +600,8 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     top.set_app_id(id.into());
     top.set_title(title.into());
     top.set_min_size(min.0, min.1);
+    // Compositors let such a window float.
+    if size == min { top.set_max_size(min.0, min.1); }
     if let Ok(m) = globals.bind::<ZxdgDecorationManagerV1, _, _>(&q, 1..=1, ()) { m.get_toplevel_decoration(&top, &q, ()).set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide); }
     // Before the first commit, so the compositor places it as a dialog. Letting go of it would undo that.
     let _parent = parent.and_then(|h| { let i = globals.bind::<ZxdgImporterV2, _, _>(&q, 1..=1, ()).ok()?.import_toplevel(h.into(), &q, ()); i.set_parent_of(&surface); Some(i) });
@@ -602,7 +611,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let waker = Waker(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
     let (sent, inbox) = mpsc::channel();
     let mut w = Window {
-        conn: conn.clone(), q: q.clone(), globals, surface, view, top, shell: base, xdg: xs, popups: vec![], light: false, seats: vec![], active: 0, size, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
+        conn: conn.clone(), q: q.clone(), globals, surface, view, top, shell: base, xdg: xs, popups: vec![], light: false, seats: vec![], active: 0, size, fixed: size == min, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
         gpu: None, coming: None, no_gpu: std::env::var_os("BOWU_CPU").is_some(), streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], waker, timer: None, sent, inbox, next: 0,
         click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, ghost: None,
     };
@@ -625,7 +634,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
         if w.dirty { w.draw_ghost(&mut app, &mut p); }
         if (w.dirty || w.light) && w.configured { w.sync_popups(&mut app); w.draw_popups(&mut app, &mut p); if !w.popups.is_empty() { conn.flush().ok(); } }
         if w.dirty && w.configured && !w.waiting { w.draw(&mut app, &mut p); }
-        if w.light { continue; }
+        if w.light && w.configured { continue; }
         let resting = !w.idle && w.coming.is_none() && w.configured;
         let rest = if w.heavy { REST } else { LONG_REST };
         if resting && w.last.elapsed() >= rest { w.rest(&mut app, &mut p); }
