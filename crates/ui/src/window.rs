@@ -16,6 +16,7 @@ use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1:
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, wp_fractional_scale_v1};
 use wayland_protocols::wp::text_input::zv3::client::{zwp_text_input_manager_v3::ZwpTextInputManagerV3, zwp_text_input_v3::{self, ZwpTextInputV3}};
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
+use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1::{self, XdgActivationTokenV1}, xdg_activation_v1::XdgActivationV1};
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1};
 use wayland_protocols::xdg::foreign::zv2::client::{zxdg_exported_v2::{self, ZxdgExportedV2}, zxdg_exporter_v2::ZxdgExporterV2, zxdg_imported_v2::ZxdgImportedV2, zxdg_importer_v2::ZxdgImporterV2};
 use wayland_protocols::xdg::shell::client::{xdg_positioner::XdgPositioner, xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -125,7 +126,7 @@ const LONG_REST: Duration = Duration::from_secs(10);
 const HIDDEN: Duration = Duration::from_millis(500);
 
 macro_rules! quiet { ($($t:ty),* $(,)?) => { $(impl Dispatch<$t, ()> for Window { fn event(_: &mut Self, _: &$t, _: <$t as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} })* } }
-quiet!(wl_compositor::WlCompositor, wl_surface::WlSurface, wl_region::WlRegion, XdgPositioner, wl_shm::WlShm, wl_shm_pool::WlShmPool, WpViewporter, WpViewport, WpFractionalScaleManagerV1, wl_data_device_manager::WlDataDeviceManager, WpCursorShapeManagerV1, WpCursorShapeDeviceV1, ZwpTextInputManagerV3, ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ZxdgImporterV2, ZxdgImportedV2, ZxdgExporterV2);
+quiet!(wl_compositor::WlCompositor, wl_surface::WlSurface, wl_region::WlRegion, XdgPositioner, wl_shm::WlShm, wl_shm_pool::WlShmPool, WpViewporter, WpViewport, WpFractionalScaleManagerV1, wl_data_device_manager::WlDataDeviceManager, WpCursorShapeManagerV1, WpCursorShapeDeviceV1, ZwpTextInputManagerV3, ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ZxdgImporterV2, ZxdgImportedV2, ZxdgExporterV2, XdgActivationV1);
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Window {
     fn event(s: &mut Self, r: &wl_registry::WlRegistry, e: wl_registry::Event, _: &GlobalListContents, _: &Connection, q: &QueueHandle<Self>) {
@@ -149,6 +150,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
     }
 }
 impl Dispatch<ZxdgExportedV2, ()> for Window { fn event(s: &mut Self, _: &ZxdgExportedV2, e: zxdg_exported_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let zxdg_exported_v2::Event::Handle { handle } = e { s.name = Some(handle); } } }
+impl Dispatch<XdgActivationTokenV1, ()> for Window { fn event(s: &mut Self, t: &XdgActivationTokenV1, e: xdg_activation_token_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let xdg_activation_token_v1::Event::Done { token } = e { s.activate(Some(&token)); t.destroy(); } } }
 impl Dispatch<wl_callback::WlCallback, ()> for Window { fn event(s: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if s.is_hidden() { s.events.push(Event::Wake); } s.waiting = false; } }
 impl Dispatch<wl_buffer::WlBuffer, ()> for Window { fn event(s: &mut Self, b: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let Some(x) = s.buffers.iter_mut().chain(s.popups.iter_mut().flat_map(|o| &mut o.buffers)).find(|x| x.wl == *b) { x.busy = false; } } }
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Window { fn event(s: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let wp_fractional_scale_v1::Event::PreferredScale { scale } = e { s.scale = scale; s.dirty = true; } } }
@@ -369,6 +371,17 @@ impl Window {
     pub fn name(&mut self) -> Option<&str> {
         if self.exported.is_none() { self.exported = self.globals.bind::<ZxdgExporterV2, _, _>(&self.q, 1..=1, ()).ok().map(|x| x.export_toplevel(&self.surface, &self.q, ())); }
         self.name.as_deref()
+    }
+    /// Asks for the window to be brought to the front, with the token of whoever wants it there. Without one the compositor is asked for its own, and may only draw attention to the window.
+    pub fn activate(&mut self, token: Option<&str>) {
+        let Ok(a) = self.globals.bind::<XdgActivationV1, _, _>(&self.q, 1..=1, ()) else { return };
+        if let Some(t) = token { a.activate(t.into(), &self.surface); } else {
+            let t = a.get_activation_token(&self.q, ());
+            if let Some((_, seat, s)) = self.seats.get(self.active).filter(|s| s.2.pressed != 0) { t.set_serial(s.pressed, seat); }
+            t.set_surface(&self.surface);
+            t.commit();
+        }
+        a.destroy();
     }
     pub fn set_title(&self, t: &str) { self.top.set_title(t.into()); }
     /// Sends `Event::Timer`, sooner if something already asked for that.
