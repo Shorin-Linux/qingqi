@@ -63,6 +63,7 @@ pub fn bytes_read(pid: u32) -> u64 {
 }
 
 /// A hidden folder for unfinished work, next to where the result goes. Removed when dropped.
+#[derive(Debug)]
 pub struct TempDir(PathBuf);
 
 impl TempDir {
