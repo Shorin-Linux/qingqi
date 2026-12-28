@@ -134,7 +134,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
         match e {
             xdg_toplevel::Event::Close => s.events.push(Event::Close),
             // One with a size of its own keeps it unless it's maximized, tiled or the like. Being resized (3), active (4) or out of sight (9) isn't.
-            xdg_toplevel::Event::Configure { width, height, states } if width > 0 && height > 0 && (!s.fixed || states.chunks_exact(4).any(|b| !matches!(u32::from_ne_bytes([b[0], b[1], b[2], b[3]]), 3 | 4 | 9))) => s.size = (width, height),
+            xdg_toplevel::Event::Configure { width, height, states } if width > 0 && height > 0 && (!s.fixed || states.as_chunks().0.iter().any(|b| !matches!(u32::from_ne_bytes(*b), 3 | 4 | 9))) => s.size = (width, height),
             _ => {}
         }
     }
