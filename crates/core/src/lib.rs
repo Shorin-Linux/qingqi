@@ -10,6 +10,8 @@ pub mod icons;
 pub mod list;
 pub mod memory;
 pub mod mime;
+mod numbers;
+pub mod office;
 pub mod ops;
 pub mod peek;
 pub mod places;
@@ -18,6 +20,7 @@ pub mod remote;
 pub mod theme;
 pub mod thumbs;
 pub mod trash;
+mod xml;
 pub mod watch;
 
 use std::path::{Path, PathBuf};
