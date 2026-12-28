@@ -3,10 +3,12 @@
 
 pub mod edit;
 pub mod el;
+pub mod fade;
 pub mod font;
 pub mod gpu;
 pub mod keys;
 pub mod paint;
 pub mod screens;
+pub mod scroll;
 pub mod widgets;
 pub mod window;
