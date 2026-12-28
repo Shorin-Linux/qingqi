@@ -152,6 +152,9 @@ impl Dispatch<wl_seat::WlSeat, u32> for Window {
         let shapes = s.globals.bind::<WpCursorShapeManagerV1, _, _>(q, 1..=1, ()).ok();
         let Some(i) = s.seat(*name) else { return };
         let t = &mut s.seats[i].2;
+        // The last mouse was unplugged. Another one needs a new pointer.
+        if !c.contains(wl_seat::Capability::Pointer) && let Some(p) = t.pointer.take() { if let Some(d) = t.shape.take() { d.destroy(); } if p.version() >= 3 { p.release(); } }
+        if !c.contains(wl_seat::Capability::Keyboard) && let Some(k) = t.keyboard.take() && k.version() >= 3 { k.release(); }
         if c.contains(wl_seat::Capability::Pointer) && t.pointer.is_none() { let p = w.get_pointer(q, *name); t.shape = shapes.as_ref().map(|m| m.get_pointer(&p, q, ())); t.pointer = Some(p); }
         if c.contains(wl_seat::Capability::Keyboard) && t.keyboard.is_none() { t.keyboard = Some(w.get_keyboard(q, *name)); }
         if let Some(m) = shapes { m.destroy(); }
