@@ -216,7 +216,7 @@ pub fn fit(full: (u32, u32), px: u32, high: u32) -> (u32, u32) {
 
 /// A preview from the cache. gdk-pixbuf may start a program for each picture, which takes ten times as long as reading one,
 /// and a folder full of them has to change its size at once.
-fn preview(path: &CStr, px: u32, high: u32) -> Option<Drawn> {
+fn preview(path: &CStr, px: u32, high: u32, most: u32) -> Option<Drawn> {
     /// libpng's `png_image`.
     #[repr(C)]
     struct Image { opaque: P, version: u32, w: u32, h: u32, format: u32, flags: u32, colours: u32, failed: u32, message: [u8; 64] }
@@ -229,7 +229,7 @@ fn preview(path: &CStr, px: u32, high: u32) -> Option<Drawn> {
         let finish = l.get::<unsafe extern "C" fn(&mut Image, P, *mut u8, c_int, P) -> c_int>(c"png_image_finish_read")?;
         let free = l.get::<unsafe extern "C" fn(&mut Image)>(c"png_image_free")?;
         if begin(&mut i, path.as_ptr()) == 0 { return None; }
-        if i.w.max(i.h) > 2048 { free(&mut i); return None; }
+        if i.w.max(i.h) > most { free(&mut i); return None; }
         i.format = RGBA;
         let mut d = vec![0u8; i.w as usize * i.h as usize * 4];
         if finish(&mut i, null_mut(), d.as_mut_ptr(), 0, null_mut()) == 0 { return None; }
@@ -247,7 +247,7 @@ fn preview(path: &CStr, px: u32, high: u32) -> Option<Drawn> {
 }
 
 fn read(path: &CStr, px: u32, high: u32, quick: bool) -> Option<Drawn> {
-    if path.to_bytes().ends_with(b".png") && (quick || path.to_bytes().windows(12).any(|w| w == b"/thumbnails/")) && let Some(d) = preview(path, px, high) { return Some(d); }
+    if path.to_bytes().ends_with(b".png") && (quick || path.to_bytes().windows(12).any(|w| w == b"/thumbnails/")) && let Some(d) = preview(path, px, high, if quick { 4096 } else { 2048 }) { return Some(d); }
     let (p, g) = (Lib::open(c"libgdk_pixbuf-2.0.so.0")?, Lib::open(c"libgobject-2.0.so.0")?);
     // SAFETY: as above, for gdk-pixbuf.
     unsafe {
