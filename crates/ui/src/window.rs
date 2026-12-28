@@ -51,6 +51,8 @@ pub enum Event {
 
 pub trait Program {
     fn event(&mut self, e: Event, w: &mut Window);
+    /// Whether to show the window by now. Asked again after whatever happens, until it's so: one that waits for a moment opens with the right content and in the right size. The compositor has said the scale by then.
+    fn opens(&mut self, _: &mut Painter, _: &mut Window) -> bool { true }
     /// Describes the frame, in pixels. `scale` is pixels per point.
     fn draw(&mut self, p: &mut Painter, w: &mut Window, size: (f32, f32), scale: f32);
     /// What's to be open over the window, each on the one before it.
@@ -94,7 +96,7 @@ pub struct Window {
     surface: wl_surface::WlSurface, view: Option<WpViewport>, top: xdg_toplevel::XdgToplevel, shell: xdg_wm_base::XdgWmBase, xdg: xdg_surface::XdgSurface,
     popups: Vec<popup::Open>, /** Something about the popups changed. */ light: bool,
     seats: Vec<(u32, wl_seat::WlSeat, Seat)>, active: usize,
-    size: (i32, i32), /** The size it has for itself, if only the program changes that. */ fixed: Option<(i32, i32)>, /** Maximized, tiled or the like. */ held: bool, scale: u32, configured: bool, /** The compositor waits for a commit. */ acked: bool, dirty: bool, brief: bool, waiting: bool, closed: bool,
+    size: (i32, i32), /** The size it has for itself, if only the program changes that. */ fixed: Option<(i32, i32)>, /** All it has had so far. */ past: Vec<(i32, i32)>, /** The compositor has given it another one. */ held: bool, /** Nothing has been shown yet. */ early: bool, scale: u32, configured: bool, /** The compositor waits for a commit. */ acked: bool, dirty: bool, brief: bool, waiting: bool, closed: bool,
     buffers: Vec<Buffer>,
     gpu: Option<Gpu>, coming: Option<mpsc::Receiver<Result<Gpu, String>>>, no_gpu: bool, /** Recent frames, to tell movement from a single change. */ streak: u32, last: Instant, idle: bool, /** What's on screen: its parts, the atlas they refer to and the size. */ shown: (Vec<Quad>, u32, (u32, u32)), /** The driver was in use, or this is the start, so there's much to give back. */ heavy: bool, began: Option<Instant>,
     events: Vec<Event>, waker: Waker, timer: Option<Instant>, sent: mpsc::Sender<Event>, inbox: mpsc::Receiver<Event>, next: u64,
@@ -132,7 +134,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
         match e {
             xdg_toplevel::Event::Close => s.events.push(Event::Close),
             xdg_toplevel::Event::Configure { width, height, states } => {
-                s.held = is_ruled(&states);
+                s.held = is_ruled(&states, (width, height), &s.past);
                 // One with a size of its own keeps it otherwise.
                 if let Some(own) = s.fixed && !s.held { s.size = own; } else if width > 0 && height > 0 { s.size = (width, height); }
             }
@@ -351,12 +353,17 @@ impl Window {
     pub fn resize(&mut self, w: i32, h: i32) {
         if self.fixed.is_none_or(|o| o == (w, h)) { return; }
         self.fixed = Some((w, h));
+        if !self.past.contains(&(w, h)) { self.past.push((w, h)); }
         self.top.set_min_size(w, h);
         self.top.set_max_size(w, h);
         // The compositor has decided on another one for now.
         if !self.held { self.size = (w, h); }
         self.redraw();
     }
+    /// Whether there has been nothing to see of it yet.
+    pub fn is_early(&self) -> bool { self.early }
+    /// Pixels per point.
+    pub fn scale(&self) -> f32 { self.scale as f32 / 120.0 }
     pub fn set_title(&self, t: &str) { self.top.set_title(t.into()); }
     /// Sends `Event::Timer`, sooner if something already asked for that.
     pub fn wake_after(&mut self, d: Duration) { let t = Instant::now() + d; self.timer = Some(self.timer.map_or(t, |o| o.min(t))); }
@@ -463,12 +470,13 @@ impl Window {
     fn draw(&mut self, app: &mut impl Program, p: &mut Painter) {
         let now = Instant::now();
         self.dirty = false;
-        let (size, k) = (self.pixels(), self.scale as f32 / 120.0);
+        let (mut size, k) = (self.pixels(), self.scale as f32 / 120.0);
         for _ in 0..8 {
             p.begin(size.0 as f32, size.1 as f32);
             app.draw(p, self, (size.0 as f32, size.1 as f32), k);
-            // A full atlas is emptied and filled again with only what's needed now.
-            if !p.ran_out() { break; }
+            // A full atlas is emptied and filled again with only what's needed now. And it may have found out that it needs another size.
+            let old = std::mem::replace(&mut size, self.pixels());
+            if !p.ran_out() && old == size { break; }
         }
         // Much of what might have changed something didn't. An animation still needs its next frame.
         if !self.dirty && self.coming.is_none() && self.shown.1 == p.epoch && self.shown.2 == size && self.shown.0 == p.quads { if std::mem::take(&mut self.acked) { self.surface.commit(); } return; }
@@ -591,8 +599,11 @@ fn changed(old: &(Vec<Quad>, u32, (u32, u32)), p: &Painter, size: (u32, u32)) ->
     })
 }
 
-/// Whether the compositor decides on the size: it does unless the window is only being resized (3), active (4) or out of sight (9).
-fn is_ruled(states: &[u8]) -> bool { states.chunks_exact(4).any(|b| !matches!(u32::from_ne_bytes([b[0], b[1], b[2], b[3]]), 3 | 4 | 9)) }
+/// Whether the compositor decides on the size of a window that has one of its own. It does for a maximized (1) or full one (2). Tiled (5 to 8) may only mean that it's to draw no edges of its own, which some say to every window, so what counts then is whether it gives a size the window never had.
+fn is_ruled(states: &[u8], size: (i32, i32), past: &[(i32, i32)]) -> bool {
+    let is = |a: u32, b: u32| states.chunks_exact(4).any(|s| (a..=b).contains(&u32::from_ne_bytes([s[0], s[1], s[2], s[3]])));
+    is(1, 2) || is(5, 8) && size.0 > 0 && size.1 > 0 && !past.contains(&size)
+}
 
 impl Drop for Buffer { fn drop(&mut self) { self.wl.destroy(); } }
 
@@ -625,7 +636,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let waker = Waker(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
     let (sent, inbox) = mpsc::channel();
     let mut w = Window {
-        conn: conn.clone(), q: q.clone(), globals, surface, view, top, shell: base, xdg: xs, popups: vec![], light: false, seats: vec![], active: 0, size, fixed: (size == min).then_some(size), held: false, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
+        conn: conn.clone(), q: q.clone(), globals, surface, view, top, shell: base, xdg: xs, popups: vec![], light: false, seats: vec![], active: 0, size, fixed: (size == min).then_some(size), past: vec![size], held: false, early: true, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
         gpu: None, coming: None, no_gpu: std::env::var_os("BOWU_CPU").is_some(), streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], waker, timer: None, sent, inbox, next: 0,
         click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, ghost: None,
     };
@@ -646,10 +657,12 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
         while let Ok(x) = w.inbox.try_recv() { w.events.push(x); }
         if !w.events.is_empty() { for x in std::mem::take(&mut w.events) { app.event(x, &mut w); } continue; }
         if w.dirty { w.draw_ghost(&mut app, &mut p); }
-        if (w.dirty || w.light) && w.configured { w.sync_popups(&mut app); w.draw_popups(&mut app, &mut p); if !w.popups.is_empty() { conn.flush().ok(); } }
-        if w.dirty && w.configured && !w.waiting { w.draw(&mut app, &mut p); }
-        if w.light && w.configured { continue; }
-        let resting = !w.idle && w.coming.is_none() && w.configured;
+        if w.early && w.configured && app.opens(&mut p, &mut w) { w.early = false; }
+        let ready = w.configured && !w.early;
+        if (w.dirty || w.light) && ready { w.sync_popups(&mut app); w.draw_popups(&mut app, &mut p); if !w.popups.is_empty() { conn.flush().ok(); } }
+        if w.dirty && ready && !w.waiting { w.draw(&mut app, &mut p); }
+        if w.light && ready { continue; }
+        let resting = !w.idle && w.coming.is_none() && ready;
         let rest = if w.heavy { REST } else { LONG_REST };
         if resting && w.last.elapsed() >= rest { w.rest(&mut app, &mut p); }
         conn.flush().ok();
@@ -674,8 +687,10 @@ mod tests {
 
     #[test]
     fn who_decides_on_the_size() {
-        let s = |v: &[u32]| is_ruled(&v.iter().flat_map(|n| n.to_ne_bytes()).collect::<Vec<_>>());
-        assert!(!s(&[]) && !s(&[4]) && !s(&[3, 4, 9]) && s(&[1, 4]) && s(&[4, 2]) && s(&[5, 6]));
+        let s = |v: &[u32], w, h| is_ruled(&v.iter().flat_map(|n| n.to_ne_bytes()).collect::<Vec<_>>(), (w, h), &[(440, 286), (440, 198)]);
+        assert!(!s(&[], 0, 0) && !s(&[4], 440, 286) && !s(&[3, 4, 9], 900, 700) && s(&[1, 4], 440, 286) && s(&[4, 2], 0, 0));
+        // Only the hint, also with a size from before the last change. Then a real tile.
+        assert!(!s(&[5, 6, 7, 8], 440, 286) && !s(&[5, 6, 7, 8, 4], 440, 198) && !s(&[5, 6, 7, 8], 0, 0) && s(&[5, 7, 8], 960, 1040));
     }
     #[test]
     fn buffers_from_before_a_resize() {
