@@ -94,7 +94,7 @@ pub struct Window {
     surface: wl_surface::WlSurface, view: Option<WpViewport>, top: xdg_toplevel::XdgToplevel, shell: xdg_wm_base::XdgWmBase, xdg: xdg_surface::XdgSurface,
     popups: Vec<popup::Open>, /** Something about the popups changed. */ light: bool,
     seats: Vec<(u32, wl_seat::WlSeat, Seat)>, active: usize,
-    size: (i32, i32), /** Only the program changes the size. */ fixed: bool, scale: u32, configured: bool, /** The compositor waits for a commit. */ acked: bool, dirty: bool, brief: bool, waiting: bool, closed: bool,
+    size: (i32, i32), /** The size it has for itself, if only the program changes that. */ fixed: Option<(i32, i32)>, /** Maximized, tiled or the like. */ held: bool, scale: u32, configured: bool, /** The compositor waits for a commit. */ acked: bool, dirty: bool, brief: bool, waiting: bool, closed: bool,
     buffers: Vec<Buffer>,
     gpu: Option<Gpu>, coming: Option<mpsc::Receiver<Result<Gpu, String>>>, no_gpu: bool, /** Recent frames, to tell movement from a single change. */ streak: u32, last: Instant, idle: bool, /** What's on screen: its parts, the atlas they refer to and the size. */ shown: (Vec<Quad>, u32, (u32, u32)), /** The driver was in use, or this is the start, so there's much to give back. */ heavy: bool, began: Option<Instant>,
     events: Vec<Event>, waker: Waker, timer: Option<Instant>, sent: mpsc::Sender<Event>, inbox: mpsc::Receiver<Event>, next: u64,
@@ -131,8 +131,11 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
     fn event(s: &mut Self, _: &xdg_toplevel::XdgToplevel, e: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match e {
             xdg_toplevel::Event::Close => s.events.push(Event::Close),
-            // One with a size of its own keeps it unless it's maximized, tiled or the like. Being resized (3), active (4) or out of sight (9) isn't.
-            xdg_toplevel::Event::Configure { width, height, states } if width > 0 && height > 0 && (!s.fixed || states.chunks_exact(4).any(|b| !matches!(u32::from_ne_bytes([b[0], b[1], b[2], b[3]]), 3 | 4 | 9))) => s.size = (width, height),
+            xdg_toplevel::Event::Configure { width, height, states } => {
+                s.held = is_ruled(&states);
+                // One with a size of its own keeps it otherwise.
+                if let Some(own) = s.fixed && !s.held { s.size = own; } else if width > 0 && height > 0 { s.size = (width, height); }
+            }
             _ => {}
         }
     }
@@ -345,7 +348,15 @@ impl Window {
     /// Whether a key that would come again is down.
     pub fn is_held(&self) -> bool { self.seats.iter().any(|s| s.2.repeat.is_some()) }
     /// Another size for a window that started with its smallest one, which nobody else can change.
-    pub fn resize(&mut self, w: i32, h: i32) { if self.fixed && self.size != (w, h) { self.top.set_min_size(w, h); self.top.set_max_size(w, h); self.size = (w, h); self.redraw(); } }
+    pub fn resize(&mut self, w: i32, h: i32) {
+        if self.fixed.is_none_or(|o| o == (w, h)) { return; }
+        self.fixed = Some((w, h));
+        self.top.set_min_size(w, h);
+        self.top.set_max_size(w, h);
+        // The compositor has decided on another one for now.
+        if !self.held { self.size = (w, h); }
+        self.redraw();
+    }
     pub fn set_title(&self, t: &str) { self.top.set_title(t.into()); }
     /// Sends `Event::Timer`, sooner if something already asked for that.
     pub fn wake_after(&mut self, d: Duration) { let t = Instant::now() + d; self.timer = Some(self.timer.map_or(t, |o| o.min(t))); }
@@ -580,6 +591,9 @@ fn changed(old: &(Vec<Quad>, u32, (u32, u32)), p: &Painter, size: (u32, u32)) ->
     })
 }
 
+/// Whether the compositor decides on the size: it does unless the window is only being resized (3), active (4) or out of sight (9).
+fn is_ruled(states: &[u8]) -> bool { states.chunks_exact(4).any(|b| !matches!(u32::from_ne_bytes([b[0], b[1], b[2], b[3]]), 3 | 4 | 9)) }
+
 impl Drop for Buffer { fn drop(&mut self) { self.wl.destroy(); } }
 
 /// Opens the window and runs until it's closed. `parent` is another program's window it belongs to, as
@@ -611,7 +625,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let waker = Waker(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
     let (sent, inbox) = mpsc::channel();
     let mut w = Window {
-        conn: conn.clone(), q: q.clone(), globals, surface, view, top, shell: base, xdg: xs, popups: vec![], light: false, seats: vec![], active: 0, size, fixed: size == min, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
+        conn: conn.clone(), q: q.clone(), globals, surface, view, top, shell: base, xdg: xs, popups: vec![], light: false, seats: vec![], active: 0, size, fixed: (size == min).then_some(size), held: false, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
         gpu: None, coming: None, no_gpu: std::env::var_os("BOWU_CPU").is_some(), streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], waker, timer: None, sent, inbox, next: 0,
         click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, ghost: None,
     };
@@ -658,6 +672,11 @@ mod tests {
     use super::*;
     use crate::paint::Kind;
 
+    #[test]
+    fn who_decides_on_the_size() {
+        let s = |v: &[u32]| is_ruled(&v.iter().flat_map(|n| n.to_ne_bytes()).collect::<Vec<_>>());
+        assert!(!s(&[]) && !s(&[4]) && !s(&[3, 4, 9]) && s(&[1, 4]) && s(&[4, 2]) && s(&[5, 6]));
+    }
     #[test]
     fn buffers_from_before_a_resize() {
         let (small, large) = ((1000, 740), (1265, 740));
