@@ -102,6 +102,19 @@ fn cached_interface() -> Option<(String, String, bool)> {
 
 /// Whether `gsettings` has ever been asked. Without that, the first window may start with another font.
 pub fn is_known() -> bool { cached_interface().is_some() }
+/// Whether the desktop wants things to move, as far as `gsettings` had said when [`load`] was last called.
+pub fn motion() -> bool { KNOWN.lock().unwrap().lines().nth(3) != Some(STILL) }
+/// What's written down for a desktop that doesn't. Nothing is for one that does.
+const STILL: &str = "still";
+
+/// Whether the portal says that motion is to be reduced. It isn't started for this, and may not know the setting.
+fn reduced() -> bool {
+    std::process::Command::new("busctl").args(["--user", "--auto-start=no", "--timeout=1", "call", "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "ReadOne", "ss", "org.freedesktop.appearance", "reduced-motion"])
+        .stderr(std::process::Stdio::null()).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "v u 1")
+}
+
+/// What's remembered of all that.
+fn known(icons: &str, font: &str, dark: bool, still: bool) -> String { format!("{icons}\n{font}\n{}\n{}", if dark { "dark" } else { "light" }, if still { format!("{STILL}\n") } else { String::new() }) }
 
 /// One value from what `gsettings list-recursively` prints: the schema, the key and the value on each line.
 fn setting(all: &str, key: &str) -> Option<String> {
@@ -114,7 +127,7 @@ pub fn refresh_interface() -> bool {
     let all = String::from_utf8_lossy(&o.stdout);
     let get = |k: &str| setting(&all, k);
     let (Some(icons), Some(font)) = (get("icon-theme"), get("font-name")) else { return false };
-    let new = format!("{icons}\n{font}\n{}\n", if get("color-scheme").is_some_and(|s| s.contains("dark")) { "dark" } else { "light" });
+    let new = known(&icons, &font, get("color-scheme").is_some_and(|s| s.contains("dark")), get("enable-animations").is_some_and(|s| s == "false") || reduced());
     let file = cache_file();
     let there = std::fs::read_to_string(&file).is_ok_and(|old| old == new) || std::fs::create_dir_all(file.parent().unwrap()).and_then(|()| std::fs::write(&file, &new)).is_ok();
     there && *KNOWN.lock().unwrap() != new
@@ -173,6 +186,14 @@ mod tests {
     fn settings_are_told_apart() {
         let s = "org.gnome.desktop.interface document-font-name 'Serif 12'\norg.gnome.desktop.interface font-name 'Noto Sans 11'\norg.gnome.desktop.interface gtk-color-scheme ''\norg.gnome.desktop.interface color-scheme 'prefer-dark'\n";
         assert_eq!(["font-name", "color-scheme", "icon-theme"].map(|k| setting(s, k)), [Some("Noto Sans 11".into()), Some("prefer-dark".into()), None]);
+    }
+
+    #[test]
+    fn a_still_desktop_is_remembered() {
+        assert_eq!(known("Papirus", "Inter 11", true, false), "Papirus\nInter 11\ndark\n");
+        for still in [false, true] { known("Papirus", "Inter 11", false, still).clone_into(&mut KNOWN.lock().unwrap()); assert_eq!(motion(), !still); }
+        KNOWN.lock().unwrap().clear();
+        assert!(motion());
     }
 
     #[test]

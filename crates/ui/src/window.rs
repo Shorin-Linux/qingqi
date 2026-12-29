@@ -3,6 +3,7 @@
 //! Frames are drawn by the CPU until several follow each other closely. Then the graphics driver is
 //! loaded in the background, and let go again once nothing has moved for a while.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, mpsc};
@@ -15,13 +16,14 @@ use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1:
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, wp_fractional_scale_v1};
 use wayland_protocols::wp::text_input::zv3::client::{zwp_text_input_manager_v3::ZwpTextInputManagerV3, zwp_text_input_v3::{self, ZwpTextInputV3}};
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
+use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1::{self, XdgActivationTokenV1}, xdg_activation_v1::XdgActivationV1};
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1};
-use wayland_protocols::xdg::foreign::zv2::client::{zxdg_imported_v2::ZxdgImportedV2, zxdg_importer_v2::ZxdgImporterV2};
+use wayland_protocols::xdg::foreign::zv2::client::{zxdg_exported_v2::{self, ZxdgExportedV2}, zxdg_exporter_v2::ZxdgExporterV2, zxdg_imported_v2::ZxdgImportedV2, zxdg_importer_v2::ZxdgImporterV2};
 use wayland_protocols::xdg::shell::client::{xdg_positioner::XdgPositioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::gpu::Gpu;
 use crate::keys::{Key, Keymap, Mods};
-use crate::paint::{Painter, Quad};
+use crate::paint::{Moved, Painter, Quad};
 
 mod popup;
 pub use popup::{AROUND, Popup, Side};
@@ -88,22 +90,32 @@ struct Seat {
     selection: Option<wl_data_offer::WlDataOffer>, drag: Option<(wl_data_offer::WlDataOffer, u32)>,
 }
 
+/// What was held with each key that waits to be handled, and whether it only came again. By then the seat may have moved on.
+#[derive(Default)]
+struct Keys { wait: VecDeque<(Mods, bool)>, now: (Mods, bool) }
+impl Keys {
+    fn came(&mut self, m: Mods, again: bool) { self.wait.push_back((m, again)); }
+    fn next(&mut self) { self.now = self.wait.pop_front().unwrap_or_default(); }
+}
+
 /// `old` is the part that doesn't show the newest frame yet: x0, y0, x1, y1.
 struct Buffer { wl: wl_buffer::WlBuffer, fd: OwnedFd, size: (u32, u32), busy: bool, old: [i32; 4] }
 
 pub struct Window {
     conn: Connection, q: QueueHandle<Window>, globals: GlobalList,
     surface: wl_surface::WlSurface, view: Option<WpViewport>, top: xdg_toplevel::XdgToplevel, shell: xdg_wm_base::XdgWmBase, xdg: xdg_surface::XdgSurface,
-    popups: Vec<popup::Open>, /** Something about the popups changed. */ light: bool,
+    popups: Vec<popup::Open>, /** Closed, but still seen for a moment. */ leaving: Vec<popup::Leaving>, /** Something about the popups changed. */ light: bool,
     seats: Vec<(u32, wl_seat::WlSeat, Seat)>, active: usize,
     size: (i32, i32), /** The size it has for itself, if only the program changes that. */ fixed: Option<(i32, i32)>, /** All it has had so far. */ past: Vec<(i32, i32)>, /** The compositor has given it another one. */ held: bool, /** Nothing has been shown yet. */ early: bool, scale: u32, configured: bool, /** The compositor waits for a commit. */ acked: bool, dirty: bool, brief: bool, waiting: bool, closed: bool,
     buffers: Vec<Buffer>,
     gpu: Option<Gpu>, coming: Option<mpsc::Receiver<Result<Gpu, String>>>, no_gpu: bool, /** Recent frames, to tell movement from a single change. */ streak: u32, last: Instant, idle: bool, /** What's on screen: its parts, the atlas they refer to and the size. */ shown: (Vec<Quad>, u32, (u32, u32)), /** The driver was in use, or this is the start, so there's much to give back. */ heavy: bool, began: Option<Instant>,
-    events: Vec<Event>, waker: Waker, timer: Option<Instant>, sent: mpsc::Sender<Event>, inbox: mpsc::Receiver<Event>, next: u64,
+    events: Vec<Event>, keys: Keys, waker: Waker, timer: Option<Instant>, sent: mpsc::Sender<Event>, inbox: mpsc::Receiver<Event>, next: u64,
     click: (Instant, (f32, f32), Button, u32), cursor: Cursor,
     /// What we put on the clipboard, and what we're dragging.
     own: Option<(wl_data_source::WlDataSource, Arc<Formats>)>, dragging: Option<wl_data_source::WlDataSource>,
     ime: Option<[f32; 4]>, drop_move: bool,
+    /// What other programs may call this window, and what keeps that true.
+    name: Option<String>, exported: Option<ZxdgExportedV2>,
     /// The picture beside the pointer during a drag, and what it was drawn from.
     ghost: Option<(wl_surface::WlSurface, Option<WpViewport>, Vec<Quad>)>,
 }
@@ -116,7 +128,7 @@ const LONG_REST: Duration = Duration::from_secs(10);
 const HIDDEN: Duration = Duration::from_millis(500);
 
 macro_rules! quiet { ($($t:ty),* $(,)?) => { $(impl Dispatch<$t, ()> for Window { fn event(_: &mut Self, _: &$t, _: <$t as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} })* } }
-quiet!(wl_compositor::WlCompositor, wl_surface::WlSurface, wl_region::WlRegion, XdgPositioner, wl_shm::WlShm, wl_shm_pool::WlShmPool, WpViewporter, WpViewport, WpFractionalScaleManagerV1, wl_data_device_manager::WlDataDeviceManager, WpCursorShapeManagerV1, WpCursorShapeDeviceV1, ZwpTextInputManagerV3, ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ZxdgImporterV2, ZxdgImportedV2);
+quiet!(wl_compositor::WlCompositor, wl_surface::WlSurface, wl_region::WlRegion, XdgPositioner, wl_shm::WlShm, wl_shm_pool::WlShmPool, WpViewporter, WpViewport, WpFractionalScaleManagerV1, wl_data_device_manager::WlDataDeviceManager, WpCursorShapeManagerV1, WpCursorShapeDeviceV1, ZwpTextInputManagerV3, ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ZxdgImporterV2, ZxdgImportedV2, ZxdgExporterV2, XdgActivationV1);
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Window {
     fn event(s: &mut Self, r: &wl_registry::WlRegistry, e: wl_registry::Event, _: &GlobalListContents, _: &Connection, q: &QueueHandle<Self>) {
@@ -142,8 +154,10 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
         }
     }
 }
+impl Dispatch<ZxdgExportedV2, ()> for Window { fn event(s: &mut Self, _: &ZxdgExportedV2, e: zxdg_exported_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let zxdg_exported_v2::Event::Handle { handle } = e { s.name = Some(handle); } } }
+impl Dispatch<XdgActivationTokenV1, ()> for Window { fn event(s: &mut Self, t: &XdgActivationTokenV1, e: xdg_activation_token_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let xdg_activation_token_v1::Event::Done { token } = e { s.activate(Some(&token)); t.destroy(); } } }
 impl Dispatch<wl_callback::WlCallback, ()> for Window { fn event(s: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if s.is_hidden() { s.events.push(Event::Wake); } s.waiting = false; } }
-impl Dispatch<wl_buffer::WlBuffer, ()> for Window { fn event(s: &mut Self, b: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let Some(x) = s.buffers.iter_mut().chain(s.popups.iter_mut().flat_map(|o| &mut o.buffers)).find(|x| x.wl == *b) { x.busy = false; } } }
+impl Dispatch<wl_buffer::WlBuffer, ()> for Window { fn event(s: &mut Self, b: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let Some(x) = s.buffers.iter_mut().find(|x| x.wl == *b) { x.busy = false; } else if let Some(x) = s.popup_buffers().find(|x| x.wl == *b) { x.busy = false; } } }
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Window { fn event(s: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let wp_fractional_scale_v1::Event::PreferredScale { scale } = e { s.scale = scale; s.dirty = true; } } }
 
 impl Dispatch<wl_seat::WlSeat, u32> for Window {
@@ -224,7 +238,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, u32> for Window {
                 let m = t.mods;
                 let Some(k) = &mut t.keymap else { return };
                 if t.rate.0 > 0 && k.repeats(key) { t.repeat = Some((key, Instant::now() + Duration::from_millis(t.rate.1.into()), false)); }
-                if let Some(k) = k.key(key, m) { s.events.push(Event::Key(k)); }
+                if let Some(k) = k.key(key, m) { s.keys.came(m, false); s.events.push(Event::Key(k)); }
             }
             _ => {}
         }
@@ -342,6 +356,9 @@ impl Window {
 
     /// Nobody has seen the last frame for a while: another workspace, or covered.
     pub fn is_hidden(&self) -> bool { self.waiting && self.began.is_some_and(|t| t.elapsed() > HIDDEN) }
+    /// Asks to hear when the window is seen next, without drawing anything. `is_hidden` then tells the truth even if nothing has
+    /// changed for long, and there's an `Event::Wake` once it's seen again after that.
+    pub fn look(&mut self) { if self.configured && !self.waiting && self.began.is_some() { self.surface.frame(&self.q, ()); self.surface.commit(); (self.waiting, self.began) = (true, Some(Instant::now())); } }
     pub fn redraw(&mut self) { self.dirty = true; self.redraw_popups(); }
     /// For an animation too short and small to start the GPU for.
     pub fn redraw_briefly(&mut self) { (self.dirty, self.brief) = (true, true); }
@@ -353,6 +370,10 @@ impl Window {
     pub fn mods(&self) -> Mods { self.seats.get(self.active).map(|s| s.2.mods).unwrap_or_default() }
     /// Whether the last key only comes again because it's held down.
     pub fn is_repeat(&self) -> bool { self.seats.get(self.active).is_some_and(|s| s.2.repeat.is_some_and(|r| r.2)) }
+    /// What was held when the key of the last `Event::Key` was pressed. `mods` is what's held by now.
+    pub fn key_mods(&self) -> Mods { self.keys.now.0 }
+    /// Whether that key had only come again because it was held down.
+    pub fn key_repeats(&self) -> bool { self.keys.now.1 }
     /// Whether a key that would come again is down.
     pub fn is_held(&self) -> bool { self.seats.iter().any(|s| s.2.repeat.is_some()) }
     /// Another size for a window that started with its smallest one, which nobody else can change.
@@ -370,6 +391,22 @@ impl Window {
     pub fn is_early(&self) -> bool { self.early }
     /// Pixels per point.
     pub fn scale(&self) -> f32 { self.scale as f32 / 120.0 }
+    /// The name by which another program can put its windows on this one, as in what `run` takes as `parent`. Asked for by the first call, and there a moment later.
+    pub fn name(&mut self) -> Option<&str> {
+        if self.exported.is_none() { self.exported = self.globals.bind::<ZxdgExporterV2, _, _>(&self.q, 1..=1, ()).ok().map(|x| x.export_toplevel(&self.surface, &self.q, ())); }
+        self.name.as_deref()
+    }
+    /// Asks for the window to be brought to the front, with the token of whoever wants it there. Without one the compositor is asked for its own, and may only draw attention to the window.
+    pub fn activate(&mut self, token: Option<&str>) {
+        let Ok(a) = self.globals.bind::<XdgActivationV1, _, _>(&self.q, 1..=1, ()) else { return };
+        if let Some(t) = token { a.activate(t.into(), &self.surface); } else {
+            let t = a.get_activation_token(&self.q, ());
+            if let Some((_, seat, s)) = self.seats.get(self.active).filter(|s| s.2.pressed != 0) { t.set_serial(s.pressed, seat); }
+            t.set_surface(&self.surface);
+            t.commit();
+        }
+        a.destroy();
+    }
     pub fn set_title(&self, t: &str) { self.top.set_title(t.into()); }
     /// Sends `Event::Timer`, sooner if something already asked for that.
     pub fn wake_after(&mut self, d: Duration) { let t = Instant::now() + d; self.timer = Some(self.timer.map_or(t, |o| o.min(t))); }
@@ -448,7 +485,7 @@ impl Window {
         }
         let (w, h) = ((r[0] * k).ceil() as u32, (r[1] * k).ceil() as u32);
         if *old != p.quads && w > 0 && h > 0 && let Some((wl, fd)) = shm(&self.globals, &self.q, (w, h)) {
-            paint(&fd, (w, h), p, [0, 0, w as i32, h as i32]);
+            paint(&fd, (w, h), p, [0, 0, w as i32, h as i32], None);
             // The place adds up over commits, so only the first one gives it.
             let (x, y) = if old.is_empty() { (r[2].round() as i32, r[3].round() as i32) } else { (0, 0) };
             if surface.version() >= 5 { surface.attach(Some(&wl), 0, 0); surface.offset(x, y); } else { surface.attach(Some(&wl), x, y); }
@@ -527,7 +564,7 @@ impl Window {
         });
         let Some(i) = i else { return };
         let b = &mut self.buffers[i];
-        if !paint(&b.fd, size, p, b.old) { return; }
+        if !paint(&b.fd, size, p, b.old, None) { return; }
         (b.busy, b.old) = (true, [0; 4]);
         self.surface.attach(Some(&b.wl), 0, 0);
         self.surface.damage_buffer(new[0], new[1], new[2] - new[0], new[3] - new[1]);
@@ -561,7 +598,7 @@ fn shm(g: &GlobalList, q: &QueueHandle<Window>, size: (u32, u32)) -> Option<(wl_
 }
 
 /// Draws one part of the frame into such pixels, which nobody may be reading.
-fn paint(fd: &OwnedFd, size: (u32, u32), p: &Painter, part: [i32; 4]) -> bool {
+fn paint(fd: &OwnedFd, size: (u32, u32), p: &Painter, part: [i32; 4], by: Option<&Moved>) -> bool {
     let len = size.0 as usize * size.1 as usize * 4;
     // Never past the end of a row, whatever is asked for.
     let part = [part[0].max(0), part[1].max(0), part[2].min(size.0 as i32), part[3].min(size.1 as i32)];
@@ -573,7 +610,7 @@ fn paint(fd: &OwnedFd, size: (u32, u32), p: &Painter, part: [i32; 4]) -> bool {
         let px = std::slice::from_raw_parts_mut(at.cast::<u32>(), len / 4);
         let [x0, y0, x1, y1] = part;
         for y in y0..y1 { px[y as usize * size.0 as usize..][x0 as usize..x1 as usize].fill(0); }
-        p.draw(px, size.0 as usize, part);
+        match by { Some(m) => p.draw_moved(px, size.0 as usize, part, m), None => p.draw(px, size.0 as usize, part) }
         libc::munmap(at, len);
     }
     true
@@ -642,9 +679,9 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let waker = Waker(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
     let (sent, inbox) = mpsc::channel();
     let mut w = Window {
-        conn: conn.clone(), q: q.clone(), globals, surface, view, top, shell: base, xdg: xs, popups: vec![], light: false, seats: vec![], active: 0, size, fixed: (size == min).then_some(size), past: vec![size], held: false, early: true, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
-        gpu: None, coming: None, no_gpu: std::env::var_os("BOWU_CPU").is_some(), streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], waker, timer: None, sent, inbox, next: 0,
-        click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, ghost: None,
+        conn: conn.clone(), q: q.clone(), globals, surface, view, top, shell: base, xdg: xs, popups: vec![], leaving: vec![], light: false, seats: vec![], active: 0, size, fixed: (size == min).then_some(size), past: vec![size], held: false, early: true, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
+        gpu: None, coming: None, no_gpu: std::env::var_os("BOWU_CPU").is_some(), streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], keys: Keys::default(), waker, timer: None, sent, inbox, next: 0,
+        click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, name: None, exported: None, ghost: None,
     };
     for g in w.globals.contents().clone_list() { if g.interface == "wl_seat" { let r = w.globals.registry().clone(); w.add_seat(&r, g.name, g.version, &q); } }
     conn.flush().ok();
@@ -657,30 +694,36 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
         let now = Instant::now();
         for i in 0..w.seats.len() {
             let t = &mut w.seats[i].2;
-            if let Some((c, at, _)) = t.repeat && at <= now && let Some(k) = &mut t.keymap { t.repeat = Some((c, now + Duration::from_millis(1000 / t.rate.0.max(1) as u64), true)); if let Some(k) = k.key(c, t.mods) { w.events.push(Event::Key(k)); } }
+            if let Some((c, at, _)) = t.repeat && at <= now && let Some(k) = &mut t.keymap { t.repeat = Some((c, now + Duration::from_millis(1000 / t.rate.0.max(1) as u64), true)); if let Some(k) = k.key(c, t.mods) { w.keys.came(t.mods, true); w.events.push(Event::Key(k)); } }
         }
         if w.timer.is_some_and(|t| t <= now) { w.timer = None; w.events.push(Event::Timer); }
         while let Ok(x) = w.inbox.try_recv() { w.events.push(x); }
-        if !w.events.is_empty() { for x in std::mem::take(&mut w.events) { app.event(x, &mut w); } continue; }
+        if !w.events.is_empty() { for x in std::mem::take(&mut w.events) { if matches!(x, Event::Key(_)) { w.keys.next(); } app.event(x, &mut w); } continue; }
         if w.dirty { w.draw_ghost(&mut app, &mut p); }
         if w.early && w.configured && app.opens(&mut p, &mut w) { w.early = false; }
         let ready = w.configured && !w.early;
-        if (w.dirty || w.light) && ready { w.sync_popups(&mut app); w.draw_popups(&mut app, &mut p); if !w.popups.is_empty() { conn.flush().ok(); } }
+        if (w.dirty || w.light) && ready { let had = w.has_popups(); w.sync_popups(&mut app); w.draw_popups(&mut app, &mut p); if had || w.has_popups() { conn.flush().ok(); } }
         if w.dirty && ready && !w.waiting { w.draw(&mut app, &mut p); }
         if w.light && ready { continue; }
-        let resting = !w.idle && w.coming.is_none() && ready;
+        w.drop_unseen();
+        let resting = !w.idle && !w.popups_move() && w.coming.is_none() && ready;
         let rest = if w.heavy { REST } else { LONG_REST };
-        if resting && w.last.elapsed() >= rest { w.rest(&mut app, &mut p); }
+        if resting && w.last.elapsed() >= rest {
+            w.rest(&mut app, &mut p);
+            // One that's open needs its own part of that again, to close with.
+            if !w.popups.is_empty() { w.redraw_popups(); continue; }
+        }
         conn.flush().ok();
         let Some(guard) = queue.prepare_read() else { continue };
-        let next = w.seats.iter().filter_map(|s| s.2.repeat.map(|r| r.1)).chain(w.timer).chain((resting && !w.idle).then_some(w.last + rest)).min();
+        let next = w.seats.iter().filter_map(|s| s.2.repeat.map(|r| r.1)).chain(w.timer).chain(w.leaving_until()).chain((resting && !w.idle).then_some(w.last + rest)).min();
         let wait = next.map_or(-1, |t| t.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32);
         let mut f = [guard.connection_fd().as_raw_fd(), w.waker.0.as_raw_fd()].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
         unsafe { libc::poll(f.as_mut_ptr(), 2, wait); }
         if f[0].revents != 0 { if let Err(x) = guard.read() && !matches!(&x, wayland_client::backend::WaylandError::Io(i) if i.kind() == std::io::ErrorKind::WouldBlock) { return Err(e(&x)); } } else { drop(guard); }
         if f[1].revents != 0 { let mut n = 0u64; unsafe { libc::read(w.waker.0.as_raw_fd(), (&raw mut n).cast(), 8); } if w.coming.is_some() { w.dirty = true; } w.events.push(Event::Wake); }
     }
-    w.close_popups(0);
+    w.leaving.clear();
+    w.close_popups(0, false);
     if let Some(r) = w.coming.take() { r.recv().ok(); }
     w.gpu = None;
     Ok(())
@@ -712,13 +755,25 @@ mod tests {
     }
 
     #[test]
+    fn a_key_keeps_what_was_held_with_it() {
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let mut k = Keys::default();
+        // All of this may have come before the first is handled.
+        k.came(ctrl, false);
+        k.came(ctrl, true);
+        k.came(Mods::default(), false);
+        let mut next = || { k.next(); k.now };
+        assert_eq!([next(), next(), next()], [(ctrl, false), (ctrl, true), (Mods::default(), false)]);
+    }
+
+    #[test]
     fn paints_only_inside() {
         // SAFETY: a new file of our own.
         let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"test".as_ptr(), 0)) };
         assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 100 * 50 * 4) }, 0);
         let mut p = Painter::new("Sans");
         p.quads = vec![Quad { rect: [0.0, 0.0, 300.0, 300.0], clip: [0.0, 0.0, 300.0, 300.0], uv: [0.0; 4], color: [255; 4], radius: 0.0, line: 0.0, kind: Kind::Rect, apart: 0 }];
-        for part in [[0, 0, 126, 50], [0, 0, 100, 90], [-5, -5, 200, 200], [120, 0, 126, 50], [50, 20, 10, 10]] { assert!(paint(&fd, (100, 50), &p, part), "{part:?}"); }
+        for part in [[0, 0, 126, 50], [0, 0, 100, 90], [-5, -5, 200, 200], [120, 0, 126, 50], [50, 20, 10, 10]] { assert!(paint(&fd, (100, 50), &p, part, None), "{part:?}"); }
         let mut b = vec![0; 100 * 50 * 4];
         std::io::Read::read_exact(&mut std::fs::File::from(fd), &mut b).unwrap();
         assert!(b.iter().all(|b| *b == 255));

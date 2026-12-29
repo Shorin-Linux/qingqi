@@ -100,7 +100,7 @@ impl Gpu {
             let sets = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bind), None).map_err(e("sets"))?;
             let (set_pool, set) = descriptors(&device, sets)?;
             let layouts = [sets];
-            let push = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::VERTEX, offset: 0, size: 8 }];
+            let push = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::VERTEX, offset: 0, size: 12 }];
             let layout = device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push), None).map_err(e("layout"))?;
             let pipeline = pipeline(&device, layout)?;
             // The first frame makes the swapchain. From then on, the compositor may take a buffer of the CPU's for an error,
@@ -255,7 +255,7 @@ impl Gpu {
             let (w, h) = (self.size.0 as f32, self.size.1 as f32);
             d.cmd_set_viewport(self.cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: w, height: h, min_depth: 0.0, max_depth: 1.0 }]);
             d.cmd_set_scissor(self.cmd, 0, &[area]);
-            d.cmd_push_constants(self.cmd, self.layout, vk::ShaderStageFlags::VERTEX, 0, &[w.to_ne_bytes(), h.to_ne_bytes()].concat());
+            d.cmd_push_constants(self.cmd, self.layout, vk::ShaderStageFlags::VERTEX, 0, &[w, h, crate::design::get().smoothing].map(f32::to_ne_bytes).concat());
             if !p.quads.is_empty() { d.cmd_bind_vertex_buffers(self.cmd, 0, &[self.buffer.0], &[0]); 
                 // Everything up to the next picture of its own goes at once.
                 let (mut from, mut now) = (0, 0);

@@ -11,7 +11,7 @@ pub type Rect = [f32; 4];
 pub type Color = [u8; 4];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum Cut { /** Runs past its box. */ No, End, Middle, /** Up to this many lines. */ Wrap(usize) }
+pub enum Cut { /** Runs past its box. */ No, End, Middle, /** In the folders of a path, and only then in the name at its end. */ Path, /** Up to this many lines. */ Wrap(usize) }
 #[derive(Clone)]
 pub struct Text { pub text: String, pub size: f32, pub bold: bool, pub mono: bool, pub color: Color, pub cut: Cut, pub center: bool, /** Points per line, or 0 for the font's own. */ pub line: f32 }
 
@@ -283,9 +283,20 @@ pub fn fit(p: &mut Painter, s: &str, st: Style, room: f32, cut: Cut) -> Vec<Stri
     let l = p.line(s, st);
     if cut == Cut::No || l.width <= room { return vec![s.into()]; }
     let left = (room - p.line("…", st).width).max(0.0);
-    let (head, tail) = if cut == Cut::Middle { (left * 0.6, left * 0.4) } else { (left, 0.0) };
+    let (head, tail) = match cut {
+        Cut::Middle => (left * 0.6, left * 0.4),
+        Cut::Path => {
+            let name = s.rfind('/').unwrap_or(0);
+            let own = l.width - starts(&l, s.len()).filter(|g| g.0 <= name).map(|g| g.1).fold(0.0, f32::max);
+            // On its own it mustn't look like one that's in no folder.
+            if own > left { return fit(p, s[name..].trim_start_matches('/'), st, room - 0.5, Cut::Middle); }
+            // Parts measured on their own don't add up to the last bit.
+            (left - own - 1.0, own + 0.01)
+        }
+        _ => (left, 0.0),
+    };
     let a = starts(&l, s.len()).filter(|g| g.1 <= head).map(|g| g.0).max().unwrap_or(0);
-    let b = if cut == Cut::Middle { starts(&l, s.len()).filter(|g| l.width - g.1 <= tail).map(|g| g.0).min().unwrap_or(s.len()).max(a) } else { s.len() };
+    let b = if matches!(cut, Cut::Middle | Cut::Path) { starts(&l, s.len()).filter(|g| l.width - g.1 <= tail).map(|g| g.0).min().unwrap_or(s.len()).max(a) } else { s.len() };
     vec![format!("{}…{}", &s[..a], &s[b..])]
 }
 
@@ -339,5 +350,14 @@ mod tests {
         assert_eq!(w.len(), 3);
         for l in m.iter().chain(&w) { let room = if m.contains(l) { 151.0 } else { 101.0 }; assert!(p.line(l, st).width <= room, "{l}"); }
         assert_eq!(fit(&mut p, "窄", st, 1.0, Cut::Wrap(9)), ["窄"]);
+        // Of a path the name stays for as long as there's room for it.
+        let s = "/usr/share/some/folders/name.theme";
+        for room in 1..300 {
+            let v = fit(&mut p, s, st, room as f32, Cut::Path).remove(0);
+            let (whole, name) = (p.line(s, st).width, p.line("name.theme", st).width);
+            assert!(p.line(&v, st).width <= room as f32 + 1.0 || room < 20, "{room} {v} {}", p.line(&v, st).width);
+            if whole <= room as f32 { assert_eq!(v, s); } else if name <= room as f32 + 0.5 { assert!(v == "name.theme" || v.ends_with("…/name.theme"), "{room} {v}"); } else { assert!(v.contains('…'), "{room} {v}"); }
+        }
+        assert_eq!(fit(&mut p, "name without folders", st, 80.0, Cut::Path), fit(&mut p, "name without folders", st, 80.0, Cut::Middle));
     }
 }
