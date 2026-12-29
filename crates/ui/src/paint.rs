@@ -13,7 +13,7 @@ pub enum Kind { /** A rounded rectangle, or its outline when `line` isn't 0. */ 
 /// One rectangle on screen, in pixels. Laid out as the vertex shader reads it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
-pub struct Quad { pub rect: [f32; 4], /** x0, y0, x1, y1. */ pub clip: [f32; 4], /** Place in the atlas. */ pub uv: [f32; 4], /** RGBA, not premultiplied. */ pub color: [u8; 4], pub radius: f32, pub line: f32, pub kind: Kind, /** Which picture, if it's one that isn't in an atlas. */ pub apart: u32 }
+pub struct Quad { pub rect: [f32; 4], /** x0, y0, x1, y1. */ pub clip: [f32; 4], /** Place in the atlas. For a shadow that ends where what throws it begins, 1 comes first. */ pub uv: [f32; 4], /** RGBA, not premultiplied. */ pub color: [u8; 4], pub radius: f32, pub line: f32, pub kind: Kind, /** Which picture, if it's one that isn't in an atlas. */ pub apart: u32 }
 
 /// Rows of packed pictures. Starts over when full, since what's on screen is quickly drawn again.
 pub struct Atlas { /** Changes when it has to be uploaded to a new texture. */ pub age: u32, pub size: u32, pub bytes: usize, pub data: Vec<u8>, shelves: Vec<(u32, u32, u32)>, /** Rows changed since they were last uploaded. */ pub dirty: (u32, u32) }
@@ -236,7 +236,7 @@ impl Painter {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Moved { pub scale: f32, pub from: (f32, f32), pub ink: f32 }
 impl Moved {
-    fn quad(&self, q: &Quad) -> Quad {
+    pub(crate) fn quad(&self, q: &Quad) -> Quad {
         let (k, (x, y)) = (self.scale, self.from);
         let mut q = *q;
         q.rect = [x + (q.rect[0] - x) * k, y + (q.rect[1] - y) * k, q.rect[2] * k, q.rect[3] * k];
@@ -318,6 +318,19 @@ impl Corner {
     /// How far out a row `y` out can go before the curve counts more than `reach + d`. For an edge at most that near, or that far, it's a safe limit. Below 0 if it's past that all along.
     fn until(&self, y: f32, d: f32) -> f32 { let r = self.reach + d; if y <= 0.0 { r } else if y >= r { -1.0 } else { r * (1.0 - (y / r).powf(self.power)).powf(1.0 / self.power) } }
 }
+/// Whole rows, as x, y, width and height, that fill a rounded rectangle and don't reach out of it.
+pub(crate) fn rows(r: [f32; 4], radius: f32) -> Vec<[i32; 4]> {
+    // Scaling leaves places a hair beside whole numbers.
+    let (up, down) = (|v: f32| (v - 0.01).ceil() as i32, |v: f32| (v + 0.01).floor() as i32);
+    let (c, mut out) = (Corner::new(radius, r[2], r[3]), Vec::<[i32; 4]>::new());
+    for y in up(r[1])..down(r[1] + r[3]) {
+        let v = c.reach - (y as f32 + 0.5 - r[1]).min(r[1] + r[3] - y as f32 - 0.5);
+        let inset = if v > 0.0 { c.reach - c.until(v, 0.0).max(0.0) } else { 0.0 };
+        let (from, to) = (up(r[0] + inset), down(r[0] + r[2] - inset));
+        match out.last_mut() { Some(l) if l[0] == from && l[2] == to - from => l[3] += 1, _ => if to > from { out.push([from, y, to - from, 1]); } }
+    }
+    out
+}
 /// Distance to the edge of a rounded rectangle.
 #[inline]
 fn edge(px: f32, py: f32, r: [f32; 4], c: Corner) -> f32 {
@@ -349,7 +362,9 @@ fn draw(p: &Painter, q: &Quad, next: Option<&Quad>, out: &mut [u32], width: usiz
     let i = if q.kind == Kind::Shadow { [r[0] + q.line, r[1] + q.line, r[2] - q.line * 2.0, r[3] - q.line * 2.0] } else { r };
     let corner = Corner::new(q.radius, i[2], i[3]);
     // What throws the shadow usually hides most of it.
-    let over_it = next.filter(|n| q.kind == Kind::Shadow && n.kind == Kind::Rect && n.color[3] == 255 && n.line == 0.0);
+    let over_it = next.filter(|n| q.kind == Kind::Shadow && n.kind == Kind::Rect && (n.color[3] == 255 || q.uv[0] == 1.0) && n.line == 0.0);
+    // Something that shines through doesn't show it either. At the edge there's as much of it as there would be beside something solid.
+    let thrower = over_it.filter(|n| n.color[3] < 255).map(|n| (n, Corner::new(n.radius, n.rect[2], n.rect[3])));
     for y in y0..y1 {
         let row = &mut out[y as usize * width..][..width];
         let py = y as f32 + 0.5;
@@ -378,7 +393,9 @@ fn draw(p: &Painter, q: &Quad, next: Option<&Quad>, out: &mut [u32], width: usiz
                 }
             }
             Kind::Shadow => {
-                let cover = |x: i32| { let k = (0.5 - edge(x as f32 + 0.5, py, i, corner) / q.line * 0.5).clamp(0.0, 1.0); (k * k * (3.0 - 2.0 * k) * 256.0) as u32 };
+                let beside = thrower.filter(|(n, _)| py > n.rect[1] - 1.0 && py < n.rect[1] + n.rect[3] + 1.0);
+                let part = |x: i32| { let k = (0.5 - edge(x as f32 + 0.5, py, i, corner) / q.line * 0.5).clamp(0.0, 1.0); k * k * (3.0 - 2.0 * k) * 256.0 };
+                let cover = |x: i32| part(x) as u32;
                 // Between the corners a row is as far from the edge all along.
                 let deep = i[3] / 2.0 - (py - i[1] - i[3] / 2.0).abs();
                 let near = if deep < corner.reach { corner.reach } else { deep.min(q.line) };
@@ -386,6 +403,14 @@ fn draw(p: &Painter, q: &Quad, next: Option<&Quad>, out: &mut [u32], width: usiz
                 let (ha, hb) = over_it.map_or((x1, x1), |n| hidden(n, py));
                 let (ha, hb) = if ha < hb { (ha.clamp(x0, x1), hb.clamp(x0, x1)) } else { (x1, x1) };
                 for (from, to) in [(x0, ha), (hb, x1)] {
+                    if let Some((n, c)) = beside {
+                        for x in from..to {
+                            let on = (0.5 - edge(x as f32 + 0.5, py, n.rect, c)).clamp(0.0, 1.0);
+                            let k = (part(x) * (1.0 - on) / (1.0 - on * n.color[3] as f32 / 255.0)) as u32;
+                            if k > 0 { over(&mut row[x as usize], col, k); }
+                        }
+                        continue;
+                    }
                     let (a, b) = (ia.clamp(from, to), ib.clamp(from, to));
                     for x in (from..a).chain(b.max(a)..to) { let k = cover(x); if k > 0 { over(&mut row[x as usize], col, k); } }
                     if a < b { let k = cover(a); if k > 0 { let m = scaled(col, k); for d in &mut row[a as usize..b as usize] { *d = mix(*d, m); } } }
@@ -484,6 +509,33 @@ mod shadow_tests {
             assert!(quick == slow, "{radius} {alpha} {moved}");
         }
     }
+    #[test]
+    fn a_shadow_can_end_where_its_thrower_begins() {
+        let with = |ground: Option<u8>, scale: f32| {
+            let mut p = Painter::new("Sans");
+            p.begin(200.0, 160.0);
+            p.shadow([30.0, 36.0, 120.0, 100.0], 16.0, 20.0, [0, 0, 0, 102]);
+            if ground.is_some() { p.quads[0].uv[0] = 1.0; }
+            // White, so it can be told from the shadow.
+            p.rect([30.0, 30.0, 120.0, 100.0], 16.0, [255; 4]);
+            if let Some(a) = ground { p.quads[1].color[3] = a; }
+            let mut out = vec![0u32; 32000];
+            p.draw_moved(&mut out, 200, [0, 0, 200, 160], &Moved { scale, from: (30.0, 30.0), ink: 1.0 });
+            out
+        };
+        for scale in [1.0, 0.953] {
+            let (solid, r) = (with(None, scale), [30.0, 30.0, 120.0 * scale, 100.0 * scale]);
+            // With all of its ground there it's the same as without this.
+            assert!(with(Some(255), scale) == solid);
+            for ground in [0u8, 69, 128, 254] { for (i, v) in with(Some(ground), scale).into_iter().enumerate() {
+                let on = (0.5 - edge((i % 200) as f32 + 0.5, (i / 200) as f32 + 0.5, r, Corner::new(16.0 * scale, r[2], r[3]))).clamp(0.0, 1.0);
+                // As much of either as next to a solid one, and never brighter than there's of it.
+                let (alpha, white) = ((v >> 24) as f32, (v & 255) as f32);
+                let (share, shadow) = (on * ground as f32, (solid[i] >> 24) as f32 - on * 255.0);
+                assert!((white - share).abs() < 3.0 && (alpha - share - shadow).abs() < 4.0 && white <= alpha, "{ground} {scale} at {},{}: {alpha} {white}, not {} {share}", i % 200, i / 200, share + shadow);
+            } }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -539,6 +591,21 @@ mod corner_tests {
         let c = Corner::new(16.0, 140.0, 130.0);
         assert_eq!((c.reach, c.power, c.edge(3.0, 4.0)), (16.0, 2.0, 5.0 - 16.0));
         design::set(Default::default());
+    }
+
+    #[test]
+    fn rows_fill_a_shape_and_stay_in_it() {
+        for (r, radius) in [([8.0, 8.0, 140.0, 130.0], 16.0f32), ([8.0, 9.4, 126.9, 121.7], 15.04), ([8.0, 8.0, 40.0, 24.0], 99.0), ([8.0, 8.0, 40.0, 24.0], 0.0)] {
+            let mut on = vec![0u8; SIZE * SIZE];
+            for [x, y, w, h] in rows(r, radius) { for y in y..y + h { for x in x..x + w { on[y as usize * SIZE + x as usize] += 1; } } }
+            // Nothing twice, less than half a pixel out where it's round, and no more than a pixel missing.
+            for (i, n) in on.iter().enumerate() {
+                let d = edge((i % SIZE) as f32 + 0.5, (i / SIZE) as f32 + 0.5, r, Corner::new(radius, r[2], r[3]));
+                assert!(if *n == 1 { d < 0.0 } else { *n == 0 && d > -1.5 }, "{r:?} {radius}: {n} at {d}");
+            }
+        }
+        assert_eq!(rows([40.0, 40.0, 270.0, 464.0], 0.0), [[40, 40, 270, 464]]);
+        assert!(rows([40.0, 40.0, 270.0, 464.0], 16.0).len() < 40 && rows([5.0, 5.0, 0.5, 0.5], 1.0).is_empty());
     }
 
     #[test]

@@ -13,8 +13,10 @@ pub struct Design {
     pub ink: f32, pub ink_from: f32,
     /// One that closes shrinks for this long, to this size, while what's written on it fades away.
     pub close: f32, pub close_to: f32,
+    /// How much of a menu's own ground there is, from 0 to 1, where the compositor blurs what's behind it. Elsewhere it's all there, and what's on it always is.
+    pub ground: f32,
 }
-impl Design { const AGREED: Self = Design { smoothing: 0.45, open: 0.13, open_from: 0.94, open_ease: [0.22, 1.0, 0.36, 1.0], ink: 0.08, ink_from: 0.4, close: 0.07, close_to: 0.96 }; }
+impl Design { const AGREED: Self = Design { smoothing: 0.45, open: 0.13, open_from: 0.94, open_ease: [0.22, 1.0, 0.36, 1.0], ink: 0.08, ink_from: 0.4, close: 0.07, close_to: 0.96, ground: 1.0 }; }
 impl Default for Design { fn default() -> Self { Self::AGREED } }
 
 /// The most time one frame moves things by. After a slow one they go on from where they were seen.
