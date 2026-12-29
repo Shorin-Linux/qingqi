@@ -2,12 +2,11 @@
 
 use std::time::{Duration, Instant};
 
+use crate::design::{STEP, motion};
 use crate::el::El;
 
 const IN: f32 = 0.18;
 const OUT: f32 = 0.15;
-/// The most time one frame moves things by. After a slow one they go on from where they were seen.
-const STEP: f32 = 0.025;
 
 /// One place where something may be open. `S` is what presses do.
 pub struct Fade<S> { /** What's open, and for how many seconds. */ now: Option<(u64, f32)>, /** How it looked when it closed, for how long it's been going, and how visible it was. */ old: Option<(El<S>, f32, f32)>, /** The last frame. */ last: Option<Instant> }
@@ -32,11 +31,12 @@ impl<S: Clone> Fade<S> {
     pub fn fresh(&self) -> bool { self.now.is_some_and(|n| n.1 == 0.0) }
     /// How visible what's open is: quickly at first, then settling.
     pub fn shown(&self) -> f32 {
+        if !motion() { return 1.0; }
         // The first frame already shows a little, one screen refresh in.
         self.now.map_or(1.0, |(_, t)| 1.0 - (1.0 - ((t + 0.008) / IN).min(1.0)).powi(3))
     }
     /// How visible what was open still is.
-    pub fn left(&self) -> f32 { self.old.as_ref().map_or(0.0, |(_, t, from)| from * (1.0 - t / OUT).max(0.0).powi(2)) }
+    pub fn left(&self) -> f32 { if !motion() { return 0.0; } self.old.as_ref().map_or(0.0, |(_, t, from)| from * (1.0 - t / OUT).max(0.0).powi(2)) }
     pub fn old(&self) -> Option<El<S>> { self.old.as_ref().map(|o| o.0.clone().shown(self.left())) }
 }
 
@@ -56,7 +56,7 @@ impl Bar {
         (self.at, self.held) = (Some(at), held);
         let on = self.until.is_some_and(|t| t > now);
         if !on { self.until = None; }
-        self.shown = if on { self.shown + by / IN } else { self.shown - by / OUT }.clamp(0.0, 1.0);
+        self.shown = if !motion() { on as u8 as f32 } else if on { self.shown + by / IN } else { self.shown - by / OUT }.clamp(0.0, 1.0);
         self.moving = self.shown != on as u8 as f32;
     }
     /// How visible it is.
@@ -92,6 +92,19 @@ mod tests {
         assert!(at(&mut f, None) && f.left() > 0.8 && f.old().unwrap().action.is_none());
         for _ in 0..8 { wait(26); at(&mut f, None); }
         assert!(!at(&mut f, None) && f.old().is_none());
+    }
+    #[test]
+    fn without_motion_all_is_there_at_once() {
+        crate::design::set_motion(false);
+        let mut f = Fade::<()>::default();
+        let tree = el().child(el().key("m-1").on_press(()));
+        assert!(!f.update(Some(1), |i| format!("m-{i}"), &tree, "") && f.shown() == 1.0 && f.fresh());
+        assert!(!f.update(None, |i| format!("m-{i}"), &tree, "") && f.old().is_none());
+        let mut b = Bar::default();
+        b.update(0.0, false);
+        b.update(9.0, false);
+        assert!(b.shown() == 1.0 && !b.moving() && b.next().is_some());
+        crate::design::set_motion(true);
     }
     #[test]
     fn a_scroll_bar_calls_only_once() {

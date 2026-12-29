@@ -2,17 +2,25 @@
 //!
 //! They're drawn by the CPU. A menu is small and rarely changes, so there's nothing to gain from a second swapchain, and
 //! the driver would first have to be loaded for it.
+//!
+//! One that's open has all presses and the keyboard, and only destroying it gives them back. So what's seen of it while it
+//! closes is on another surface in the same place, which nothing can be pressed on. That one stands ready from the start,
+//! since the compositor has to be asked for it, and takes over in the same moment.
 
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{wl_callback::WlCallback, wl_compositor::WlCompositor, wl_region::WlRegion, wl_surface::WlSurface};
+use wayland_client::globals::GlobalList;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, wp_fractional_scale_v1::{self, WpFractionalScaleV1}};
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 use wayland_protocols::xdg::shell::client::{xdg_popup::{self, XdgPopup}, xdg_positioner::{Anchor, ConstraintAdjustment, Gravity, XdgPositioner}, xdg_surface::{self, XdgSurface}};
 
 use super::{Buffer, Event, Program, Window, paint, shm};
-use crate::paint::{Painter, Quad};
+use crate::design::{self, STEP, motion};
+use crate::paint::{Moved, Painter, Pixels, Quad};
 
 /// Where a popup goes beside what it belongs to. The compositor puts it elsewhere if there's no room.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -26,29 +34,47 @@ pub struct Popup { pub id: u64, pub at: [f32; 4], pub side: Side, pub size: (f32
 /// compositor expects them.
 pub const AROUND: f32 = 40.0;
 
-pub(super) struct Open {
-    /** Its own for as long as it's there, while `id` is what it shows now. */ key: u64, id: u64, surface: WlSurface, view: Option<WpViewport>, fraction: Option<WpFractionalScaleV1>, xdg: XdgSurface, popup: XdgPopup,
-    /// Where what it belongs to is, and where it is itself once that's known. Both from the window's corner.
-    base: (f32, f32), next: Option<[f32; 4]>, place: Option<[f32; 4]>, /** Where what's on screen is. */ there: Option<[f32; 4]>,
-    /// How often it was moved, the last move the compositor knows of, and whether it has given a place for the last one.
-    moves: u32, moved: u32, settled: bool,
-    scale: u32, acked: bool, pub(super) waiting: bool, pub(super) dirty: bool, shown: Option<(Vec<Quad>, u32, (u32, u32))>, pub(super) buffers: Vec<Buffer>,
-}
-impl Drop for Open {
+/// Without a frame for this long nobody sees one that closes, and it's gone.
+const UNSEEN: Duration = Duration::from_millis(100);
+
+/// A surface that's a popup. Its number is its own for as long as it's there.
+struct Sheet { key: u64, /** Whether it can be pressed. */ pressed: bool, surface: WlSurface, view: Option<WpViewport>, xdg: XdgSurface, popup: XdgPopup }
+impl Drop for Sheet {
     fn drop(&mut self) {
         self.popup.destroy();
         self.xdg.destroy();
-        if let Some(f) = &self.fraction { f.destroy(); }
         if let Some(v) = &self.view { v.destroy(); }
         self.surface.destroy();
     }
 }
+
+/// What's on one: its parts, the atlas they refer to, how big it is in pixels and in points, and pixels for it.
+#[derive(Default)]
+struct Shown { quads: Vec<Quad>, apart: Vec<Rc<Pixels>>, epoch: u32, size: (u32, u32), points: (f32, f32), /** Drawn at its own size. */ still: bool, buffers: Vec<Buffer> }
+
+pub(super) struct Open {
+    sheet: Sheet, /** What it shows now. */ id: u64, fraction: Option<WpFractionalScaleV1>,
+    /// Where the window is, or the popup it's on, then what it belongs to, and where it is itself once that's known. All from the window's corner.
+    base: (f32, f32), at: [f32; 4], side: Side, next: Option<[f32; 4]>, place: Option<[f32; 4]>, /** Where what's on screen is. */ there: Option<[f32; 4]>,
+    /// How often it was moved, the last move the compositor knows of, and whether it has given a place for the last one.
+    moves: u32, moved: u32, settled: bool,
+    scale: u32, acked: bool, waiting: bool, dirty: bool, shown: Option<Shown>,
+    /// For how many seconds it has been opening, until that's over, and when it was last drawn.
+    opens: Option<f32>, last: Instant,
+    /// What takes over when it closes, where that is, and whether the compositor has agreed to it.
+    after: Option<(Sheet, [f32; 4], bool)>,
+}
+impl Drop for Open { fn drop(&mut self) { if let Some(f) = &self.fraction { f.destroy(); } } }
+
+/// One that closes: how it looked, around which point it shrinks, and for how many seconds it has.
+pub(super) struct Leaving { sheet: Sheet, shown: Shown, from: (f32, f32), look: (f32, f32), gone: f32, last: Instant, waiting: bool }
 
 impl Dispatch<XdgSurface, u64> for Window {
     fn event(s: &mut Self, x: &XdgSurface, e: xdg_surface::Event, id: &u64, _: &Connection, _: &QueueHandle<Self>) {
         let xdg_surface::Event::Configure { serial } = e else { return };
         x.ack_configure(serial);
         if let Some(o) = s.popup(*id) { (o.place, o.acked, o.dirty, o.settled) = (o.next, true, true, o.moves == o.moved); s.light = true; }
+        else if let Some(a) = s.popups.iter_mut().find_map(|o| o.after.as_mut().filter(|a| a.0.key == *id)) { a.2 = true; }
     }
 }
 impl Dispatch<XdgPopup, u64> for Window {
@@ -57,12 +83,18 @@ impl Dispatch<XdgPopup, u64> for Window {
             xdg_popup::Event::Configure { x, y, width, height } => if let Some(o) = s.popup(*id) { o.next = Some([o.base.0 + x as f32, o.base.1 + y as f32, width.max(1) as f32, height.max(1) as f32]); },
             xdg_popup::Event::Repositioned { token } => if let Some(o) = s.popup(*id) { o.moved = token; },
             // Pressed elsewhere, or it was never allowed. Those on it go as well, and the innermost first.
-            xdg_popup::Event::PopupDone => if let Some(i) = s.popups.iter().position(|o| o.key == *id) { let id = s.popups[i].id; s.close_popups(i); s.events.push(Event::Dismissed(id)); },
+            xdg_popup::Event::PopupDone => if let Some(i) = s.popups.iter().position(|o| o.sheet.key == *id) { let id = s.popups[i].id; s.close_popups(i, true); s.events.push(Event::Dismissed(id)); } else {
+                s.leaving.retain(|l| l.sheet.key != *id);
+                for o in &mut s.popups { o.after.take_if(|a| a.0.key == *id); }
+            },
             _ => {}
         }
     }
 }
-impl Dispatch<WlCallback, u64> for Window { fn event(s: &mut Self, _: &WlCallback, _: wayland_client::protocol::wl_callback::Event, id: &u64, _: &Connection, _: &QueueHandle<Self>) { if let Some(o) = s.popup(*id) { o.waiting = false; } } }
+impl Dispatch<WlCallback, u64> for Window { fn event(s: &mut Self, _: &WlCallback, _: wayland_client::protocol::wl_callback::Event, id: &u64, _: &Connection, _: &QueueHandle<Self>) {
+    // The next step of a motion comes with it.
+    if let Some(o) = s.popup(*id) { o.waiting = false; s.light |= o.opens.is_some(); } else if let Some(l) = s.leaving.iter_mut().find(|l| l.sheet.key == *id) { l.waiting = false; s.light = true; }
+} }
 impl Dispatch<WpFractionalScaleV1, u64> for Window {
     fn event(s: &mut Self, _: &WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, id: &u64, _: &Connection, _: &QueueHandle<Self>) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = e && let Some(o) = s.popup(*id) { (o.scale, o.dirty) = (scale, true); s.light = true; }
@@ -70,29 +102,46 @@ impl Dispatch<WpFractionalScaleV1, u64> for Window {
 }
 
 impl Window {
-    fn popup(&mut self, key: u64) -> Option<&mut Open> { self.popups.iter_mut().find(|o| o.key == key) }
+    fn popup(&mut self, key: u64) -> Option<&mut Open> { self.popups.iter_mut().find(|o| o.sheet.key == key) }
     /// How far a surface's corner is from the window's.
-    pub(super) fn origin(&self, s: &WlSurface) -> (f32, f32) { self.popups.iter().find(|o| o.surface == *s).and_then(|o| o.there).map_or((0.0, 0.0), |p| (p[0] - AROUND, p[1] - AROUND)) }
+    pub(super) fn origin(&self, s: &WlSurface) -> (f32, f32) { self.popups.iter().find(|o| o.sheet.surface == *s).and_then(|o| o.there).map_or((0.0, 0.0), |p| (p[0] - AROUND, p[1] - AROUND)) }
     /// Draws only what's open over the window again.
     pub fn redraw_popups(&mut self) { self.light = true; for o in &mut self.popups { o.dirty = true; } }
 
-    pub(super) fn close_popups(&mut self, from: usize) { while self.popups.len() > from { self.popups.pop(); } }
+    /// The pixels of all of them.
+    pub(super) fn popup_buffers(&mut self) -> impl Iterator<Item = &mut Buffer> { self.popups.iter_mut().filter_map(|o| o.shown.as_mut()).chain(self.leaving.iter_mut().map(|l| &mut l.shown)).flat_map(|s| &mut s.buffers) }
+    /// Whether there are any, open or closing.
+    pub(super) fn has_popups(&self) -> bool { !self.popups.is_empty() || !self.leaving.is_empty() }
+
+    /// The innermost first. They're gone for every press and key at once, whether they're still seen for a moment or not.
+    pub(super) fn close_popups(&mut self, from: usize, seen: bool) {
+        while self.popups.len() > from && let Some(mut o) = self.popups.pop() {
+            let look = o.opens.map_or(Some((1.0, 1.0)), design::opening).unwrap_or((1.0, 1.0));
+            if seen && motion() && let Some(place) = o.there && let Some((sheet, _, true)) = o.after.take_if(|a| a.1 == place) && let Some(shown) = o.shown.take() {
+                self.leaving.push(Leaving { sheet, shown, from: corner(o.at, o.side, place), look, gone: 0.0, last: Instant::now(), waiting: false });
+                self.light = true;
+            }
+        }
+    }
+    /// When to give up on one that closes, if there's no frame before.
+    pub(super) fn leaving_until(&self) -> Option<Instant> { self.leaving.iter().map(|l| l.last + UNSEEN).min() }
+    pub(super) fn drop_unseen(&mut self) { self.leaving.retain(|l| l.last.elapsed() < UNSEEN); }
     /// Closes what the program doesn't want any more, and opens what's new.
     pub(super) fn sync_popups(&mut self, app: &mut impl Program) {
         self.light = false;
         let want = app.popups();
         let same = self.popups.iter().zip(&want).take_while(|(o, w)| o.id == w.id).count();
         // Another one in the same place takes over what's there, so that nothing is gone in between. The first one can't, since its grab is for one press.
-        if same > 0 && let Some(w) = want.get(same) && self.popups.get(same).is_some_and(|o| o.shown.is_some() && o.popup.version() >= 3) { self.close_popups(same + 1); self.move_popup(same, w); }
-        else { self.close_popups(same); }
+        if same > 0 && let Some(w) = want.get(same) && self.popups.get(same).is_some_and(|o| o.shown.is_some() && o.sheet.popup.version() >= 3) { self.close_popups(same + 1, true); self.move_popup(same, w); }
+        else { self.close_popups(same, true); }
         // One goes on another only once that's on screen.
         for w in &want[self.popups.len()..] {
             if self.popups.last().is_some_and(|o| o.shown.is_none() || !o.settled) || self.open_popup(w).is_none() { break; }
         }
     }
 
-    /// Where one goes on the one below it, and where that is.
-    fn positioner(&self, below: Option<&Open>, p: &Popup) -> (XdgPositioner, (f32, f32)) {
+    /// Where one goes on the one below it, where that is, and what it belongs to on it.
+    fn positioner(&self, below: Option<&Open>, p: &Popup) -> (XdgPositioner, (f32, f32), [f32; 4]) {
         let (base, room) = below.and_then(|o| o.place).map_or(((0.0, 0.0), (self.size.0 as f32, self.size.1 as f32)), |r| ((r[0], r[1]), (r[2], r[3])));
         let at = within(p.at, room);
         let how = self.shell.create_positioner(&self.q, ());
@@ -109,92 +158,170 @@ impl Window {
         how.set_constraint_adjustment(or | C::SlideX | C::SlideY | C::ResizeY);
         // It's put right again when the screen changes.
         if how.version() >= 3 { how.set_reactive(); }
-        (how, base)
+        (how, base, [base.0 + at[0] as f32, base.1 + at[1] as f32, at[2] as f32, at[3] as f32])
     }
 
     /// Shows another one in an open popup. What was there stays on screen until the compositor has said where the new one goes and that's drawn.
     fn move_popup(&mut self, i: usize, p: &Popup) {
-        let (how, base) = self.positioner(i.checked_sub(1).map(|n| &self.popups[n]), p);
+        let (how, base, at) = self.positioner(i.checked_sub(1).map(|n| &self.popups[n]), p);
         let o = &mut self.popups[i];
-        (o.id, o.base, o.moves, o.settled, o.dirty) = (p.id, base, o.moves.wrapping_add(1), false, true);
-        o.popup.reposition(&how, o.moves);
+        (o.id, o.base, o.at, o.side, o.moves, o.settled, o.dirty) = (p.id, base, at, p.side, o.moves.wrapping_add(1), false, true);
+        o.sheet.popup.reposition(&how, o.moves);
         how.destroy();
+    }
+
+    /// A new surface at a place on the window, or on a popup.
+    fn sheet(&self, on: &XdgSurface, how: &XdgPositioner, pressed: bool) -> Option<Sheet> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let (g, q, key) = (&self.globals, &self.q, NEXT.fetch_add(1, Ordering::Relaxed));
+        let surface = g.bind::<WlCompositor, _, _>(q, 4..=6, ()).ok()?.create_surface(q, ());
+        let view = g.bind::<WpViewporter, _, _>(q, 1..=1, ()).ok().map(|v| v.get_viewport(&surface, q, ()));
+        let xdg = self.shell.get_xdg_surface(&surface, q, key);
+        let popup = xdg.get_popup(Some(on), how, q, key);
+        Some(Sheet { key, pressed, surface, view, xdg, popup })
     }
 
     fn open_popup(&mut self, p: &Popup) -> Option<()> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let key = NEXT.fetch_add(1, Ordering::Relaxed);
-        let (g, q) = (&self.globals, &self.q);
-        let surface = g.bind::<WlCompositor, _, _>(q, 4..=6, ()).ok()?.create_surface(q, ());
-        let view = g.bind::<WpViewporter, _, _>(q, 1..=1, ()).ok().map(|v| v.get_viewport(&surface, q, ()));
-        let fraction = view.as_ref().and_then(|_| Some(g.bind::<WpFractionalScaleManagerV1, _, _>(q, 1..=1, ()).ok()?.get_fractional_scale(&surface, q, key)));
-        let xdg = self.shell.get_xdg_surface(&surface, q, key);
         let below = self.popups.last();
-        let (how, base) = self.positioner(below, p);
-        let popup = xdg.get_popup(Some(below.map_or(&self.xdg, |o| &o.xdg)), &how, q, key);
+        let (how, base, at) = self.positioner(below, p);
+        let sheet = self.sheet(below.map_or(&self.xdg, |o| &o.sheet.xdg), &how, true);
         how.destroy();
+        let sheet = sheet?;
+        let fraction = sheet.view.as_ref().and_then(|_| Some(self.globals.bind::<WpFractionalScaleManagerV1, _, _>(&self.q, 1..=1, ()).ok()?.get_fractional_scale(&sheet.surface, &self.q, sheet.key)));
         // The first one has the keyboard and all presses. Others belong to it, and their events come here anyway.
-        if below.is_none() && let Some((_, seat, t)) = self.seats.get(self.active) { popup.grab(seat, t.pressed); }
-        surface.commit();
-        self.popups.push(Open { key, id: p.id, surface, view, fraction, xdg, popup, base, next: None, place: None, there: None, moves: 0, moved: 0, settled: false, scale: self.scale, acked: false, waiting: false, dirty: true, shown: None, buffers: vec![] });
+        if below.is_none() && let Some((_, seat, t)) = self.seats.get(self.active) { sheet.popup.grab(seat, t.pressed); }
+        sheet.surface.commit();
+        self.popups.push(Open { sheet, id: p.id, fraction, base, at, side: p.side, next: None, place: None, there: None, moves: 0, moved: 0, settled: false, scale: self.scale, acked: false, waiting: false, dirty: true, shown: None, opens: None, last: Instant::now(), after: None });
         Some(())
+    }
+
+    /// Prepares what takes over when a popup closes. It's on the window, as the popup's own parent may close with it, and exactly in its place.
+    fn prepare(&mut self, i: usize) {
+        let Some(place) = self.popups[i].there.filter(|p| motion() && self.popups[i].after.as_ref().is_none_or(|a| a.1 != *p)) else { return };
+        let how = self.shell.create_positioner(&self.q, ());
+        how.set_size(place[2] as i32, place[3] as i32);
+        how.set_anchor_rect(0, 0, 1, 1);
+        how.set_anchor(Anchor::TopLeft);
+        how.set_gravity(Gravity::BottomRight);
+        how.set_offset(place[0] as i32, place[1] as i32);
+        let sheet = self.sheet(&self.xdg, &how, false);
+        how.destroy();
+        if let Some(s) = &sheet { s.surface.commit(); }
+        self.popups[i].after = sheet.map(|s| (s, place, false));
     }
 
     pub(super) fn draw_popups(&mut self, app: &mut impl Program, p: &mut Painter) {
+        self.draw_leaving(p);
         for i in 0..self.popups.len() {
             let o = &mut self.popups[i];
-            let Some(place) = o.place.filter(|_| o.dirty && !o.waiting && o.settled) else { continue };
-            let (id, k) = (o.id, o.scale as f32 / 120.0);
-            o.dirty = false;
+            let Some(place) = o.place.filter(|_| !o.waiting && o.settled) else { continue };
+            let (id, k, now) = (o.id, o.scale as f32 / 120.0, Instant::now());
+            // Its first frame is where the motion starts, and shows as soon as it would without one.
+            if o.shown.is_none() { o.opens = Some(0.0); } else if let Some(t) = &mut o.opens { *t += (now - o.last).as_secs_f32().min(STEP); } else if !o.dirty { continue; }
+            o.last = now;
+            let look = o.opens.filter(|_| motion()).and_then(design::opening);
+            if look.is_none() { o.opens = None; }
             let (w, h) = (place[2] + AROUND * 2.0, place[3] + AROUND * 2.0);
             let px = |v: f32| ((v * k).round() as u32).max(1);
             let size = (px(w), px(h));
+            let new = std::mem::take(&mut o.dirty) || o.shown.as_ref().is_some_and(|s| s.epoch != p.epoch);
             // What the window's last frame was made of is still needed.
             let (frame, apart, epoch) = (std::mem::take(&mut p.quads), std::mem::take(&mut p.apart), p.epoch);
-            for _ in 0..8 {
+            if new { for _ in 0..8 {
                 p.start(size.0 as f32, size.1 as f32);
                 app.draw_popup(id, p, self, place, k);
                 if !p.ran_out() { break; }
-            }
-            let ok = self.show_popup(i, p, size, (w, h)).is_some();
+            } }
+            let ok = self.show_popup(i, p, new.then_some((size, (w, h))), look).is_some();
             (p.quads, p.apart) = (frame, apart);
             if p.epoch != epoch { self.dirty = true; }
             // Without room for its pixels it would hold the keyboard unseen.
-            if !ok { self.close_popups(i); self.events.push(Event::Dismissed(id)); return; }
+            if !ok { self.close_popups(i, false); self.events.push(Event::Dismissed(id)); return; }
+            self.prepare(i);
         }
     }
 
-    fn show_popup(&mut self, i: usize, p: &Painter, size: (u32, u32), points: (f32, f32)) -> Option<()> {
+    /// `new` is how big it is in pixels and in points if the painter has made it anew. Otherwise only its motion goes on.
+    fn show_popup(&mut self, i: usize, p: &mut Painter, new: Option<((u32, u32), (f32, f32))>, look: Option<(f32, f32)>) -> Option<()> {
         let o = &mut self.popups[i];
-        let first = o.shown.is_none();
+        let (first, moves) = (o.shown.is_none(), look.is_some());
         o.there = o.place;
-        if o.shown.as_ref().is_some_and(|s| s.0 == p.quads && s.1 == p.epoch && s.2 == size) { if std::mem::take(&mut o.acked) { o.surface.commit(); } return Some(()); }
-        o.buffers.retain(|b| b.busy || b.size == size);
-        let all = [0, 0, size.0 as i32, size.1 as i32];
-        let n = match o.buffers.iter().position(|b| !b.busy) {
-            Some(n) => n,
-            None => { let (wl, fd) = shm(&self.globals, &self.q, size)?; o.buffers.push(Buffer { wl, fd, size, busy: false, old: all }); o.buffers.len() - 1 }
-        };
-        if !paint(&o.buffers[n].fd, size, p, all) { return None; }
-        o.buffers[n].busy = true;
-        if first || o.acked {
-            // The menu without its shadow: what the compositor rounds, blurs and keeps on the screen, and what can be pressed.
-            let (a, w, h) = (AROUND as i32, (points.0 - AROUND * 2.0) as i32, (points.1 - AROUND * 2.0) as i32);
-            o.xdg.set_window_geometry(a, a, w, h);
-            if let Ok(c) = self.globals.bind::<WlCompositor, _, _>(&self.q, 4..=6, ()) { let r: WlRegion = c.create_region(&self.q, ()); r.add(a, a, w, h); o.surface.set_input_region(Some(&r)); r.destroy(); }
-        }
-        if let Some(v) = &o.view { v.set_destination(points.0 as i32, points.1 as i32); }
-        o.surface.attach(Some(&o.buffers[n].wl), 0, 0);
-        o.surface.damage_buffer(0, 0, all[2], all[3]);
-        o.surface.frame(&self.q, o.key);
-        o.surface.commit();
-        (o.waiting, o.acked) = (true, false);
         let s = o.shown.get_or_insert_default();
-        s.0.clone_from(&p.quads);
-        (s.1, s.2) = (p.epoch, size);
+        if let Some((size, points)) = new {
+            // The same as before, and at rest since then.
+            let same = !first && s.still && !moves && s.quads == p.quads && s.epoch == p.epoch && s.size == size;
+            std::mem::swap(&mut s.quads, &mut p.quads);
+            std::mem::swap(&mut s.apart, &mut p.apart);
+            (s.epoch, s.size, s.points) = (p.epoch, size, points);
+            if same { if std::mem::take(&mut o.acked) { o.sheet.surface.commit(); } return Some(()); }
+        }
+        s.still = !moves;
+        let (k, place) = (s.size.0 as f32 / s.points.0, o.place?);
+        let from = corner(o.at, o.side, place);
+        show(&self.globals, &self.q, &o.sheet, s, p, look.map(|l| moved(l, from, k)), first || std::mem::take(&mut o.acked))?;
+        o.waiting = true;
         // What's to open on it can come now.
         if first { self.light = true; }
         Some(())
+    }
+
+    /// The next step of those that close.
+    fn draw_leaving(&mut self, p: &mut Painter) {
+        let (g, q) = (&self.globals, &self.q);
+        self.leaving.retain_mut(|l| {
+            if l.waiting { return true; }
+            // The first step comes with the change itself.
+            let first = l.gone == 0.0;
+            l.gone += if first { 0.008 } else { l.last.elapsed().as_secs_f32().min(STEP) };
+            l.last = Instant::now();
+            let Some(look) = design::closing(l.look, l.gone).filter(|_| motion() && l.shown.epoch == p.epoch) else { return false };
+            let k = l.shown.size.0 as f32 / l.shown.points.0;
+            l.waiting = true;
+            show(g, q, &l.sheet, &mut l.shown, p, Some(moved(look, l.from, k)), first).is_some()
+        });
+    }
+}
+
+fn moved((scale, ink): (f32, f32), from: (f32, f32), k: f32) -> Moved { Moved { scale, from: ((from.0 + AROUND) * k, (from.1 + AROUND) * k), ink } }
+
+/// Puts it on the screen. `new` when its place or size may be.
+fn show(g: &GlobalList, q: &QueueHandle<Window>, on: &Sheet, s: &mut Shown, p: &mut Painter, by: Option<Moved>, new: bool) -> Option<()> {
+    let (size, points) = (s.size, s.points);
+    s.buffers.retain(|b| b.busy || b.size == size);
+    let all = [0, 0, size.0 as i32, size.1 as i32];
+    let n = match s.buffers.iter().position(|b| !b.busy) {
+        Some(n) => n,
+        None => { let (wl, fd) = shm(g, q, size)?; s.buffers.push(Buffer { wl, fd, size, busy: false, old: all }); s.buffers.len() - 1 }
+    };
+    let mut swap = |p: &mut Painter| { std::mem::swap(&mut s.quads, &mut p.quads); std::mem::swap(&mut s.apart, &mut p.apart); };
+    swap(p);
+    let done = paint(&s.buffers[n].fd, size, p, all, by.as_ref());
+    swap(p);
+    if !done { return None; }
+    s.buffers[n].busy = true;
+    if new {
+        // The menu without its shadow: what the compositor rounds, blurs and keeps on the screen, and what can be pressed.
+        let (a, w, h) = (AROUND as i32, (points.0 - AROUND * 2.0) as i32, (points.1 - AROUND * 2.0) as i32);
+        on.xdg.set_window_geometry(a, a, w, h);
+        if let Ok(c) = g.bind::<WlCompositor, _, _>(q, 4..=6, ()) { let r: WlRegion = c.create_region(q, ()); if on.pressed { r.add(a, a, w, h); } on.surface.set_input_region(Some(&r)); r.destroy(); }
+    }
+    if let Some(v) = &on.view { v.set_destination(points.0 as i32, points.1 as i32); }
+    on.surface.attach(Some(&s.buffers[n].wl), 0, 0);
+    on.surface.damage_buffer(0, 0, all[2], all[3]);
+    on.surface.frame(q, on.key);
+    on.surface.commit();
+    Some(())
+}
+
+/// The corner of a popup, from its own, that's at what it belongs to. The compositor may have put it on the other side.
+fn corner(at: [f32; 4], side: Side, r: [f32; 4]) -> (f32, f32) {
+    // Its near and its far edge, and what each of them would be at.
+    let one = |r: f32, len: f32, near: f32, far: f32| if (r - near).abs() <= (r + len - far).abs() { 0.0 } else { len };
+    let (left, right, top, bottom) = (at[0], at[0] + at[2], at[1], at[1] + at[3]);
+    match side {
+        Side::Below => (one(r[0], r[2], left, right), one(r[1], r[3], bottom, top)),
+        Side::Above => (one(r[0], r[2], left, right), if (r[1] + r[3] - top).abs() <= (r[1] - bottom).abs() { r[3] } else { 0.0 }),
+        Side::Beside => (one(r[0], r[2], right, left), one(r[1], r[3], top, bottom)),
     }
 }
 
@@ -215,6 +342,18 @@ mod tests {
         assert_eq!(within([-9.0, -9.0, 4.0, 4.0], (100.0, 100.0)), [0, 0, 1, 1]);
         assert_eq!(within([50.0, 90.0, 900.0, 900.0], (100.0, 100.0)), [50, 90, 50, 10]);
         assert_eq!(within([0.0, 0.0, 0.0, 0.0], (0.0, 0.0)), [0, 0, 1, 1]);
+    }
+    #[test]
+    fn a_menu_grows_from_what_it_belongs_to() {
+        let press = [500.0, 300.0, 1.0, 1.0];
+        let below = |x, y| corner(press, Side::Below, [x, y, 270.0, 400.0]);
+        assert_eq!([below(500.0, 301.0), below(231.0, 301.0), below(500.0, -100.0), below(231.0, -100.0)], [(0.0, 0.0), (270.0, 0.0), (0.0, 400.0), (270.0, 400.0)]);
+        // Pushed in where it fits on neither side.
+        assert_eq!((below(480.0, 301.0), below(500.0, 20.0)), ((0.0, 0.0), (0.0, 400.0)));
+        let button = [100.0, 500.0, 80.0, 40.0];
+        assert_eq!((corner(button, Side::Above, [100.0, 100.0, 270.0, 400.0]), corner(button, Side::Above, [100.0, 540.0, 270.0, 400.0])), ((0.0, 400.0), (0.0, 0.0)));
+        let entry = [104.0, 200.0, 262.0, 44.0];
+        assert_eq!((corner(entry, Side::Beside, [366.0, 200.0, 270.0, 300.0]), corner(entry, Side::Beside, [-166.0, 200.0, 270.0, 300.0]), corner(entry, Side::Beside, [366.0, -50.0, 270.0, 300.0])), ((0.0, 0.0), (270.0, 0.0), (0.0, 300.0)));
     }
     #[test]
     fn room_for_the_shadow_is_whole_pixels() {
