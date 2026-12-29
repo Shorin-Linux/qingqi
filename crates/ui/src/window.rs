@@ -673,10 +673,13 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
         if w.dirty && w.configured && !w.waiting { w.draw(&mut app, &mut p); }
         if w.light && w.configured { continue; }
         w.drop_unseen();
-        // What a menu closes with is made of what would be let go of.
-        let resting = !w.idle && !w.has_popups() && w.coming.is_none() && w.configured;
+        let resting = !w.idle && !w.popups_move() && w.coming.is_none() && w.configured;
         let rest = if w.heavy { REST } else { LONG_REST };
-        if resting && w.last.elapsed() >= rest { w.rest(&mut app, &mut p); }
+        if resting && w.last.elapsed() >= rest {
+            w.rest(&mut app, &mut p);
+            // One that's open needs its own part of that again, to close with.
+            if !w.popups.is_empty() { w.redraw_popups(); continue; }
+        }
         conn.flush().ok();
         let Some(guard) = queue.prepare_read() else { continue };
         let next = w.seats.iter().filter_map(|s| s.2.repeat.map(|r| r.1)).chain(w.timer).chain(w.leaving_until()).chain((resting && !w.idle).then_some(w.last + rest)).min();

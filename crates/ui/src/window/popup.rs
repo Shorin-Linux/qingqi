@@ -110,6 +110,8 @@ impl Window {
 
     /// The pixels of all of them.
     pub(super) fn popup_buffers(&mut self) -> impl Iterator<Item = &mut Buffer> { self.popups.iter_mut().filter_map(|o| o.shown.as_mut()).chain(self.leaving.iter_mut().map(|l| &mut l.shown)).flat_map(|s| &mut s.buffers) }
+    /// Whether one of them is opening or closing.
+    pub(super) fn popups_move(&self) -> bool { !self.leaving.is_empty() || self.popups.iter().any(|o| o.opens.is_some()) }
     /// Whether there are any, open or closing.
     pub(super) fn has_popups(&self) -> bool { !self.popups.is_empty() || !self.leaving.is_empty() }
 
