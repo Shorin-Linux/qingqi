@@ -27,6 +27,8 @@ impl Hint {
         match &mut self.next { Some((o, _)) if o.key == a.key => *o = a, n => *n = Some((a, Instant::now() + Duration::from_secs_f32(design::get().hint.after))) }
         false
     }
+    /// To be asked whenever there's a new picture: what's under the pointer may have moved or gone without it. Nothing begins by that.
+    pub fn still(&mut self, what: impl FnOnce() -> Option<About>) { if self.up || self.next.is_some() { self.over(what()); } }
     /// After a press or a key it's not wanted any more. True if it has to be drawn.
     pub fn enough(&mut self) -> bool {
         let up = std::mem::take(&mut self.up);
@@ -80,6 +82,21 @@ mod tests {
     use super::*;
     fn about(key: &str) -> Option<About> { Some(About { key: key.into(), text: format!("about {key}").into(), at: [100.0, 100.0, 50.0, 20.0], within: None }) }
 
+    #[test]
+    fn goes_with_what_its_about() {
+        let mut h = Hint::default();
+        h.still(|| about("a"));
+        assert!(h.next().is_none());
+        h.over(about("a"));
+        h.still(|| None);
+        assert!(h.next().is_none() && h.text().is_none());
+        h.over(about("a"));
+        assert!(h.due(h.next().unwrap()));
+        h.still(|| about("b"));
+        assert!(h.up && h.text() == Some("about b"));
+        h.still(|| None);
+        assert!(!h.up);
+    }
     #[test]
     fn comes_after_a_moment_and_then_follows() {
         let mut h = Hint::default();
