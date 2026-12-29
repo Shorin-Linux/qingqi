@@ -7,7 +7,7 @@ use std::cell::Cell;
 pub struct Design {
     /// How much further than its radius a corner reaches along each edge, in radii, from 0 to 1. A superellipse then goes over into the edges without a visible seam. At 0 it's a circle's.
     pub smoothing: f32,
-    /// A menu that opens grows for this long, from this size, this quickly.
+    /// A menu that opens grows for this long, from this size, this quickly. Agreed is none of it: it's all there at once.
     pub open: f32, pub open_from: f32, pub open_ease: [f32; 4],
     /// Meanwhile what's written on it goes from this visible to fully visible.
     pub ink: f32, pub ink_from: f32,
@@ -16,7 +16,7 @@ pub struct Design {
     /// How much of a menu's own ground there is, from 0 to 1, where the compositor blurs what's behind it. Elsewhere it's all there, and what's on it always is.
     pub ground: f32,
 }
-impl Design { const AGREED: Self = Design { smoothing: 0.45, open: 0.13, open_from: 0.94, open_ease: [0.22, 1.0, 0.36, 1.0], ink: 0.08, ink_from: 0.4, close: 0.07, close_to: 0.96, ground: 1.0 }; }
+impl Design { const AGREED: Self = Design { smoothing: 0.45, open: 0.0, open_from: 0.94, open_ease: [0.22, 1.0, 0.36, 1.0], ink: 0.0, ink_from: 0.4, close: 0.07, close_to: 0.96, ground: 1.0 }; }
 impl Default for Design { fn default() -> Self { Self::AGREED } }
 
 /// The most time one frame moves things by. After a slow one they go on from where they were seen.
@@ -51,8 +51,15 @@ fn bezier([x1, y1, x2, y2]: [f32; 4], x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// With times to open in.
+    fn grows() -> Design { Design { open: 0.13, ink: 0.08, ..Design::default() } }
     #[test]
-    fn menus_grow_and_shrink_as_agreed() {
+    fn menus_are_there_at_once_and_shrink() {
+        assert_eq!((opening(0.0), closing((1.0, 1.0), 0.0), closing((1.0, 1.0), 0.07), closes()), (None, Some((1.0, 1.0)), None, true));
+    }
+    #[test]
+    fn menus_can_grow() {
+        set(grows());
         assert_eq!(opening(0.0).map(|m| ((m.0 * 1000.0).round(), m.1)), Some((940.0, 0.4)));
         assert_eq!((opening(0.08).unwrap().1, opening(0.13), closing((1.0, 1.0), 0.07)), (1.0, None, None));
         // What browsers give for this curve.
@@ -64,6 +71,7 @@ mod tests {
         assert_eq!(closing(half, 0.0), Some(half));
         let end = closing(half, 0.0699).unwrap();
         assert!(end.0 < half.0 && end.0 > half.0 * 0.959 && end.1 < 0.01);
+        set(Design::default());
     }
     #[test]
     fn what_takes_no_time_doesnt_move() {
@@ -78,7 +86,7 @@ mod tests {
         // Text that takes longer than the menu gets to its end too.
         with(0.05, 0.2, 0.07);
         assert!(opening(0.19).is_some_and(|m| m.0 == 1.0 && m.1 > 0.9 && m.1 < 1.0) && opening(0.2).is_none());
-        for ease in [[0.0; 4], [1.0; 4], [1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 1.0, 0.0]] { set(Design { open_ease: ease, ..Design::default() }); for i in 0..13 { let m = opening(i as f32 / 100.0).unwrap(); assert!((0.93999..=1.0).contains(&m.0), "{ease:?} {i} {m:?}"); } }
+        for ease in [[0.0; 4], [1.0; 4], [1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 1.0, 0.0]] { set(Design { open_ease: ease, ..grows() }); for i in 0..13 { let m = opening(i as f32 / 100.0).unwrap(); assert!((0.93999..=1.0).contains(&m.0), "{ease:?} {i} {m:?}"); } }
         set(Design::default());
     }
 }
