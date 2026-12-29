@@ -7,10 +7,12 @@ use crate::keys::{Key, Mods};
 pub enum Did { No, Moved, Typed, Copy(String), Cut(String), Paste }
 
 #[derive(Clone, Debug, Default)]
-pub struct TextEdit { pub text: String, pub focused: bool, pub secret: bool, /** Where the selection starts, and the caret, in bytes. */ pub sel: (usize, usize), /** What an input method is composing, shown at the caret. */ pub preedit: String, past: Vec<(String, usize)>, future: Vec<(String, usize)> }
+pub struct TextEdit { pub text: String, pub focused: bool, pub secret: bool, /** As many characters as it may have, or 0 if any number will do. */ pub most: usize, /** Where the selection starts, and the caret, in bytes. */ pub sel: (usize, usize), /** What an input method is composing, shown at the caret. */ pub preedit: String, past: Vec<(String, usize)>, future: Vec<(String, usize)> }
 
 impl TextEdit {
     pub fn new(s: &str) -> Self { TextEdit { text: s.into(), sel: (s.len(), s.len()), ..Default::default() } }
+    /// With at most so many characters. What's more than that is left out, however it comes in.
+    pub fn upto(most: usize) -> Self { TextEdit { most, ..Default::default() } }
     pub fn secure(mut self) -> Self { self.secret = true; self }
     pub fn set_selection(&mut self, a: usize, b: usize) { self.sel = (self.near(a), self.near(b)); }
     pub fn range(&self) -> std::ops::Range<usize> { self.sel.0.min(self.sel.1)..self.sel.0.max(self.sel.1) }
@@ -19,7 +21,9 @@ impl TextEdit {
 
     /// Replaces the selection. Line breaks can't be in a single line.
     pub fn insert(&mut self, s: &str) {
-        let (s, r) = (s.replace(['\n', '\r'], " "), self.range());
+        let r = self.range();
+        let room = if self.most > 0 { self.most.saturating_sub(self.text.chars().count() - self.text[r.clone()].chars().count()) } else { usize::MAX };
+        let s: String = s.chars().take(room).map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c }).collect();
         if s.is_empty() && r.is_empty() { return; }
         self.past.push((self.text.clone(), self.sel.1));
         if self.past.len() > 50 { self.past.remove(0); }
