@@ -13,14 +13,15 @@ use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{wl_callback::WlCallback, wl_compositor::WlCompositor, wl_region::WlRegion, wl_surface::WlSurface};
 use wayland_client::globals::GlobalList;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_protocols::ext::background_effect::v1::client::{ext_background_effect_manager_v1::{self, Capability, ExtBackgroundEffectManagerV1}, ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, wp_fractional_scale_v1::{self, WpFractionalScaleV1}};
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 use wayland_protocols::xdg::shell::client::{xdg_popup::{self, XdgPopup}, xdg_positioner::{Anchor, ConstraintAdjustment, Gravity, XdgPositioner}, xdg_surface::{self, XdgSurface}};
 
 use super::{Buffer, Event, Program, Window, paint, shm};
 use crate::design::{self, STEP, motion};
-use crate::paint::{Moved, Painter, Pixels, Quad};
+use crate::paint::{Kind, Moved, Painter, Pixels, Quad, rows};
 
 /// Where a popup goes beside what it belongs to. The compositor puts it elsewhere if there's no room.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,9 +39,11 @@ pub const AROUND: f32 = 40.0;
 const UNSEEN: Duration = Duration::from_millis(100);
 
 /// A surface that's a popup. Its number is its own for as long as it's there.
-struct Sheet { key: u64, /** Whether it can be pressed. */ pressed: bool, surface: WlSurface, view: Option<WpViewport>, xdg: XdgSurface, popup: XdgPopup }
+struct Sheet { /** Where it wants what's behind it blurred, as it was last said. */ blur: Option<(ExtBackgroundEffectSurfaceV1, Vec<[i32; 4]>)>, key: u64, /** Whether it can be pressed. */ pressed: bool, surface: WlSurface, view: Option<WpViewport>, xdg: XdgSurface, popup: XdgPopup }
 impl Drop for Sheet {
     fn drop(&mut self) {
+        // Asked for after its surface is gone, anything would be an error.
+        if let Some((b, _)) = &self.blur { b.destroy(); }
         self.popup.destroy();
         self.xdg.destroy();
         if let Some(v) = &self.view { v.destroy(); }
@@ -50,7 +53,7 @@ impl Drop for Sheet {
 
 /// What's on one: its parts, the atlas they refer to, how big it is in pixels and in points, and pixels for it.
 #[derive(Default)]
-struct Shown { quads: Vec<Quad>, apart: Vec<Rc<Pixels>>, epoch: u32, size: (u32, u32), points: (f32, f32), /** Drawn at its own size. */ still: bool, buffers: Vec<Buffer> }
+struct Shown { quads: Vec<Quad>, apart: Vec<Rc<Pixels>>, epoch: u32, size: (u32, u32), points: (f32, f32), /** Drawn at its own size. */ still: bool, /** How much of its ground there is. */ ground: f32, buffers: Vec<Buffer> }
 
 pub(super) struct Open {
     sheet: Sheet, /** What it shows now. */ id: u64, fraction: Option<WpFractionalScaleV1>,
@@ -91,9 +94,14 @@ impl Dispatch<XdgPopup, u64> for Window {
         }
     }
 }
+impl Dispatch<ExtBackgroundEffectManagerV1, ()> for Window {
+    fn event(s: &mut Self, _: &ExtBackgroundEffectManagerV1, e: ext_background_effect_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let ext_background_effect_manager_v1::Event::Capabilities { flags } = e { s.blurs = matches!(flags, WEnum::Value(c) if c.contains(Capability::Blur)); s.redraw_popups(); }
+    }
+}
 impl Dispatch<WlCallback, u64> for Window { fn event(s: &mut Self, _: &WlCallback, _: wayland_client::protocol::wl_callback::Event, id: &u64, _: &Connection, _: &QueueHandle<Self>) {
-    // The next step of a motion comes with it.
-    if let Some(o) = s.popup(*id) { o.waiting = false; s.light |= o.opens.is_some(); } else if let Some(l) = s.leaving.iter_mut().find(|l| l.sheet.key == *id) { l.waiting = false; s.light = true; }
+    // The next step of a motion comes with it, and what has changed since the last frame.
+    if let Some(o) = s.popup(*id) { o.waiting = false; s.light |= o.opens.is_some() || o.dirty; } else if let Some(l) = s.leaving.iter_mut().find(|l| l.sheet.key == *id) { l.waiting = false; s.light = true; }
 } }
 impl Dispatch<WpFractionalScaleV1, u64> for Window {
     fn event(s: &mut Self, _: &WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, id: &u64, _: &Connection, _: &QueueHandle<Self>) {
@@ -105,6 +113,16 @@ impl Window {
     fn popup(&mut self, key: u64) -> Option<&mut Open> { self.popups.iter_mut().find(|o| o.sheet.key == key) }
     /// How far a surface's corner is from the window's.
     pub(super) fn origin(&self, s: &WlSurface) -> (f32, f32) { self.popups.iter().find(|o| o.sheet.surface == *s).and_then(|o| o.there).map_or((0.0, 0.0), |p| (p[0] - AROUND, p[1] - AROUND)) }
+    /// Asks whether there's blur, but only once something is to be seen through.
+    pub(super) fn want_blur(&mut self) {
+        if design::get().ground >= 1.0 || self.effects.is_some() { return; }
+        self.effects = self.globals.bind(&self.q, 1..=1, ()).ok().zip(self.globals.bind(&self.q, 4..=6, ()).ok());
+    }
+    /// Whoever offered it may be gone.
+    pub(super) fn check_blur(&mut self) {
+        if self.globals.contents().with_list(|l| l.iter().any(|g| g.interface == ExtBackgroundEffectManagerV1::interface().name)) { return; }
+        if let Some((m, _)) = self.effects.take() { m.destroy(); self.blurs = false; self.redraw_popups(); }
+    }
     /// Draws only what's open over the window again.
     pub fn redraw_popups(&mut self) { self.light = true; for o in &mut self.popups { o.dirty = true; } }
 
@@ -180,7 +198,7 @@ impl Window {
         let view = g.bind::<WpViewporter, _, _>(q, 1..=1, ()).ok().map(|v| v.get_viewport(&surface, q, ()));
         let xdg = self.shell.get_xdg_surface(&surface, q, key);
         let popup = xdg.get_popup(Some(on), how, q, key);
-        Some(Sheet { key, pressed, surface, view, xdg, popup })
+        Some(Sheet { blur: None, key, pressed, surface, view, xdg, popup })
     }
 
     fn open_popup(&mut self, p: &Popup) -> Option<()> {
@@ -214,19 +232,20 @@ impl Window {
 
     pub(super) fn draw_popups(&mut self, app: &mut impl Program, p: &mut Painter) {
         self.draw_leaving(p);
+        let ground = if self.blurs { design::get().ground.clamp(0.0, 1.0) } else { 1.0 };
         for i in 0..self.popups.len() {
             let o = &mut self.popups[i];
             let Some(place) = o.place.filter(|_| !o.waiting && o.settled) else { continue };
             let (id, k, now) = (o.id, o.scale as f32 / 120.0, Instant::now());
             // Its first frame is where the motion starts, and shows as soon as it would without one.
-            if o.shown.is_none() { o.opens = Some(0.0); } else if let Some(t) = &mut o.opens { *t += (now - o.last).as_secs_f32().min(STEP); } else if !o.dirty { continue; }
+            if o.shown.is_none() { o.opens = Some(0.0); } else if let Some(t) = &mut o.opens { *t += (now - o.last).as_secs_f32().min(STEP); } else if !o.dirty && o.shown.as_ref().is_some_and(|s| s.ground == ground) { continue; }
             o.last = now;
             let look = o.opens.filter(|_| motion()).and_then(design::opening);
             if look.is_none() { o.opens = None; }
             let (w, h) = (place[2] + AROUND * 2.0, place[3] + AROUND * 2.0);
             let px = |v: f32| ((v * k).round() as u32).max(1);
             let size = (px(w), px(h));
-            let new = std::mem::take(&mut o.dirty) || o.shown.as_ref().is_some_and(|s| s.epoch != p.epoch);
+            let new = std::mem::take(&mut o.dirty) || o.shown.as_ref().is_some_and(|s| s.epoch != p.epoch || s.ground != ground);
             // What the window's last frame was made of is still needed.
             let (frame, apart, epoch) = (std::mem::take(&mut p.quads), std::mem::take(&mut p.apart), p.epoch);
             if new { for _ in 0..8 {
@@ -234,7 +253,8 @@ impl Window {
                 app.draw_popup(id, p, self, place, k);
                 if !p.ran_out() { break; }
             } }
-            let ok = self.show_popup(i, p, new.then_some((size, (w, h))), look).is_some();
+            if new && ground < 1.0 { thin(&mut p.quads, [w - AROUND * 2.0, h - AROUND * 2.0].map(|v| v * k), ground); }
+            let ok = self.show_popup(i, p, new.then_some((size, (w, h), ground)), look).is_some();
             (p.quads, p.apart) = (frame, apart);
             if p.epoch != epoch { self.dirty = true; }
             // Without room for its pixels it would hold the keyboard unseen.
@@ -243,24 +263,24 @@ impl Window {
         }
     }
 
-    /// `new` is how big it is in pixels and in points if the painter has made it anew. Otherwise only its motion goes on.
-    fn show_popup(&mut self, i: usize, p: &mut Painter, new: Option<((u32, u32), (f32, f32))>, look: Option<(f32, f32)>) -> Option<()> {
+    /// `new` is how big it is in pixels and in points, and how much of its ground there is, if the painter has made it anew. Otherwise only its motion goes on.
+    fn show_popup(&mut self, i: usize, p: &mut Painter, new: Option<Drawn>, look: Option<(f32, f32)>) -> Option<()> {
         let o = &mut self.popups[i];
         let (first, moves) = (o.shown.is_none(), look.is_some());
         o.there = o.place;
         let s = o.shown.get_or_insert_default();
-        if let Some((size, points)) = new {
+        if let Some((size, points, ground)) = new {
             // The same as before, and at rest since then.
             let same = !first && s.still && !moves && s.quads == p.quads && s.epoch == p.epoch && s.size == size;
             std::mem::swap(&mut s.quads, &mut p.quads);
             std::mem::swap(&mut s.apart, &mut p.apart);
-            (s.epoch, s.size, s.points) = (p.epoch, size, points);
+            (s.epoch, s.size, s.points, s.ground) = (p.epoch, size, points, ground);
             if same { if std::mem::take(&mut o.acked) { o.sheet.surface.commit(); } return Some(()); }
         }
         s.still = !moves;
         let (k, place) = (s.size.0 as f32 / s.points.0, o.place?);
         let from = corner(o.at, o.side, place);
-        show(&self.globals, &self.q, &o.sheet, s, p, look.map(|l| moved(l, from, k)), first || std::mem::take(&mut o.acked))?;
+        show(&self.globals, &self.q, self.effects.as_ref(), &mut o.sheet, s, p, look.map(|l| moved(l, from, k)), first || std::mem::take(&mut o.acked))?;
         o.waiting = true;
         // What's to open on it can come now.
         if first { self.light = true; }
@@ -269,7 +289,7 @@ impl Window {
 
     /// The next step of those that close.
     fn draw_leaving(&mut self, p: &mut Painter) {
-        let (g, q) = (&self.globals, &self.q);
+        let (g, q, effects) = (&self.globals, &self.q, self.effects.as_ref());
         self.leaving.retain_mut(|l| {
             if l.waiting { return true; }
             // The first step comes with the change itself.
@@ -281,15 +301,37 @@ impl Window {
             l.waiting = true;
             let mut m = moved(look, l.from, k);
             if design::get().close_all { (m.all, m.ink) = (m.ink, 1.0); }
-            show(g, q, &l.sheet, &mut l.shown, p, Some(m), first).is_some()
+            show(g, q, effects, &mut l.sheet, &mut l.shown, p, Some(m), first).is_some()
         });
     }
 }
 
 fn moved((scale, ink): (f32, f32), from: (f32, f32), k: f32) -> Moved { Moved { scale, from: ((from.0 + AROUND) * k, (from.1 + AROUND) * k), ink, all: 1.0 } }
 
+/// How big a popup is in pixels and in points, and how much of its ground there is.
+type Drawn = ((u32, u32), (f32, f32), f32);
+
+/// The ground of a popup: the first thing on it that's as large as all of it.
+fn ground(v: &[Quad], [w, h]: [f32; 2]) -> Option<usize> { v.iter().position(|q| q.kind == Kind::Rect && q.line == 0.0 && (q.rect[2] - w).abs() < 2.0 && (q.rect[3] - h).abs() < 2.0) }
+/// Leaves only so much of that, and nothing of the shadow under it.
+fn thin(v: &mut [Quad], size: [f32; 2], left: f32) {
+    let Some(i) = ground(v, size) else { return };
+    v[i].color[3] = (v[i].color[3] as f32 * left).round() as u8;
+    if let Some(s) = i.checked_sub(1).map(|i| &mut v[i]).filter(|s| s.kind == Kind::Shadow) { s.uv[0] = 1.0; }
+}
+/// Where something shines through one, in points: where its ground is.
+fn behind(s: &Shown, by: Option<&Moved>) -> Vec<[i32; 4]> {
+    let (k, w, h) = (s.size.0 as f32 / s.points.0, s.points.0 - AROUND * 2.0, s.points.1 - AROUND * 2.0);
+    let Some(i) = ground(&s.quads, [w * k, h * k]).filter(|_| s.ground < 1.0) else { return vec![] };
+    // At rest it's where the compositor has put it, and not a rounded pixel beside that.
+    let q = Quad { rect: [AROUND * k, AROUND * k, w * k, h * k], ..s.quads[i] };
+    let q = by.map_or(q, |m| m.quad(&q));
+    rows(q.rect.map(|v| v / k), q.radius / k)
+}
+
 /// Puts it on the screen. `new` when its place or size may be.
-fn show(g: &GlobalList, q: &QueueHandle<Window>, on: &Sheet, s: &mut Shown, p: &mut Painter, by: Option<Moved>, new: bool) -> Option<()> {
+#[allow(clippy::too_many_arguments)]
+fn show(g: &GlobalList, q: &QueueHandle<Window>, effects: Option<&(ExtBackgroundEffectManagerV1, WlCompositor)>, on: &mut Sheet, s: &mut Shown, p: &mut Painter, by: Option<Moved>, new: bool) -> Option<()> {
     let (size, points) = (s.size, s.points);
     s.buffers.retain(|b| b.busy || b.size == size);
     let all = [0, 0, size.0 as i32, size.1 as i32];
@@ -308,6 +350,17 @@ fn show(g: &GlobalList, q: &QueueHandle<Window>, on: &Sheet, s: &mut Shown, p: &
         let (a, w, h) = (AROUND as i32, (points.0 - AROUND * 2.0) as i32, (points.1 - AROUND * 2.0) as i32);
         on.xdg.set_window_geometry(a, a, w, h);
         if let Ok(c) = g.bind::<WlCompositor, _, _>(q, 4..=6, ()) { let r: WlRegion = c.create_region(q, ()); if on.pressed { r.add(a, a, w, h); } on.surface.set_input_region(Some(&r)); r.destroy(); }
+    }
+    // What's behind it is blurred where it is in this very frame.
+    let area = behind(s, by.as_ref());
+    if area.is_empty() { if let Some((b, _)) = on.blur.take() { b.destroy(); } }
+    else if on.blur.as_ref().is_none_or(|b| b.1 != area) && let Some((m, c)) = effects {
+        let (effect, last) = on.blur.get_or_insert_with(|| (m.get_background_effect(&on.surface, q, ()), vec![]));
+        let r = c.create_region(q, ());
+        for [x, y, w, h] in &area { r.add(*x, *y, *w, *h); }
+        effect.set_blur_region(Some(&r));
+        r.destroy();
+        *last = area;
     }
     if let Some(v) = &on.view { v.set_destination(points.0 as i32, points.1 as i32); }
     on.surface.attach(Some(&s.buffers[n].wl), 0, 0);
@@ -358,6 +411,25 @@ mod tests {
         assert_eq!((corner(button, Side::Above, [100.0, 100.0, 270.0, 400.0]), corner(button, Side::Above, [100.0, 540.0, 270.0, 400.0])), ((0.0, 400.0), (0.0, 0.0)));
         let entry = [104.0, 200.0, 262.0, 44.0];
         assert_eq!((corner(entry, Side::Beside, [366.0, 200.0, 270.0, 300.0]), corner(entry, Side::Beside, [-166.0, 200.0, 270.0, 300.0]), corner(entry, Side::Beside, [366.0, -50.0, 270.0, 300.0])), ((0.0, 0.0), (270.0, 0.0), (0.0, 300.0)));
+    }
+    #[test]
+    fn blur_is_where_the_menu_is() {
+        let quad = |kind, line| Quad { rect: [80.0, 80.0, 540.0, 400.0], clip: [0.0, 0.0, 700.0, 560.0], uv: [0.0; 4], color: [9, 9, 9, 240], radius: 32.0, line, kind, apart: 0 };
+        let shown = |ground| { let mut quads = vec![quad(Kind::Shadow, 48.0), quad(Kind::Rect, 0.0), quad(Kind::Rect, 2.0), Quad { rect: [92.0, 92.0, 516.0, 64.0], ..quad(Kind::Rect, 0.0) }]; if ground < 1.0 { thin(&mut quads, [540.0, 400.0], ground); } Shown { quads, size: (700, 560), points: (350.0, 280.0), ground, ..Shown::default() } };
+        // Only the ground is thinner, and the shadow knows.
+        assert_eq!((shown(0.5).quads.iter().map(|q| q.color[3]).collect::<Vec<_>>(), shown(0.5).quads[0].uv[0], shown(0.0).quads[1].color[3]), (vec![240, 120, 240, 240], 1.0, 0));
+        let end = |v: &[[i32; 4]]| (v.iter().map(|r| r[0]).min(), v.first().map(|r| r[1]), v.iter().map(|r| r[0] + r[2]).max(), v.last().map(|r| r[1] + r[3]));
+        for ground in [0.0, 0.5] { assert_eq!(end(&behind(&shown(ground), None)), (Some(40), Some(40), Some(310), Some(240))); }
+        // It gets smaller with it, at the same corner.
+        let m = moved((0.94, 0.4), (270.0, 0.0), 2.0);
+        assert_eq!(end(&behind(&shown(0.5), Some(&m))), (Some(57), Some(40), Some(310), Some(228)));
+        assert!(behind(&shown(1.0), None).is_empty() && behind(&Shown { quads: vec![], ..shown(0.5) }, None).is_empty());
+        // Where a point isn't a whole number of pixels nothing is left out at the edges.
+        for k in [1.25f32, 1.5, 1.1] {
+            let px = |v: f32| (v * k).round();
+            let s = Shown { quads: vec![Quad { rect: [px(40.0), px(40.0), px(271.0), px(333.0)], ..quad(Kind::Rect, 0.0) }], size: (px(351.0) as u32, px(413.0) as u32), points: (351.0, 413.0), ground: 0.5, ..Shown::default() };
+            assert_eq!(end(&behind(&s, None)), (Some(40), Some(40), Some(311), Some(373)), "{k}");
+        }
     }
     #[test]
     fn room_for_the_shadow_is_whole_pixels() {
