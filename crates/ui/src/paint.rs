@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::design::SMOOTH;
 use crate::font::{Fonts, Glyph, Style};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -213,15 +214,33 @@ impl Painter {
     pub fn draw(&self, out: &mut [u32], width: usize, area: [i32; 4]) {
         // Whatever is below something that covers all of it can't be seen. That saves most of the work while a film plays.
         let first = self.quads.iter().rposition(|q| self.hides(q, area)).unwrap_or(0);
-        for q in &self.quads[first..] { draw(self, q, out, width, area); }
+        for (i, q) in self.quads.iter().enumerate().skip(first) { draw(self, q, self.quads.get(i + 1), out, width, area, false); }
     }
+    /// The same at another size, for something that grows or shrinks. Its last step is `draw`, which is sharper.
+    pub fn draw_moved(&self, out: &mut [u32], width: usize, area: [i32; 4], m: &Moved) { for (i, q) in self.quads.iter().enumerate() { draw(self, &m.quad(q), self.quads.get(i + 1).map(|q| m.quad(q)).as_ref(), out, width, area, true); } }
     fn hides(&self, q: &Quad, a: [i32; 4]) -> bool {
         if q.color[3] != 255 || q.line != 0.0 || !(q.kind == Kind::Rect || q.kind == Kind::Apart && self.find(q.apart).is_some_and(|p| p.apart.is_some_and(|a| a.solid))) { return false; }
         // The corners are missing, so it has to be clear of them on one side.
         let within = |x: f32, y: f32| a[0] as f32 >= (q.rect[0] + x).max(q.clip[0]) && a[2] as f32 <= (q.rect[0] + q.rect[2] - x).min(q.clip[2]) && a[1] as f32 >= (q.rect[1] + y).max(q.clip[1]) && a[3] as f32 <= (q.rect[1] + q.rect[3] - y).min(q.clip[3]);
-        within(q.radius, 0.0) || within(0.0, q.radius)
+        let r = Corner::new(q.radius, q.rect[2], q.rect[3]).reach;
+        within(r, 0.0) || within(0.0, r)
     }
     fn find(&self, id: u32) -> Option<&Rc<Pixels>> { self.apart.iter().find(|p| p.id == id) }
+}
+
+/// A frame that's shown larger or smaller than it is. `scale` is around the point `from`, which stays where it is, and `ink` is how visible text and pictures are.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Moved { pub scale: f32, pub from: (f32, f32), pub ink: f32 }
+impl Moved {
+    fn quad(&self, q: &Quad) -> Quad {
+        let (k, (x, y)) = (self.scale, self.from);
+        let mut q = *q;
+        q.rect = [x + (q.rect[0] - x) * k, y + (q.rect[1] - y) * k, q.rect[2] * k, q.rect[3] * k];
+        q.clip = [x + (q.clip[0] - x) * k, y + (q.clip[1] - y) * k, x + (q.clip[2] - x) * k, y + (q.clip[3] - y) * k];
+        (q.radius, q.line) = (q.radius * k, q.line * k);
+        if !matches!(q.kind, Kind::Rect | Kind::Shadow) { q.color[3] = (q.color[3] as f32 * self.ink) as u8; }
+        q
+    }
 }
 
 /// A colour scaled by coverage, 0 to 256, and what share of the old colour stays. `c` is premultiplied, 0 to 255.
@@ -265,16 +284,54 @@ fn stretch(p: &Pixels, q: &Quad, out: &mut [u32], x0: i32, py: f32, a: u32) {
     }
 }
 
-/// Distance to the edge of a rounded rectangle, less than 0 inside.
+/// The shape of a rectangle's corners. Each takes up `reach` of both its edges, and is u^power + v^power = 1 between them.
+#[derive(Clone, Copy)]
+struct Corner { reach: f32, power: f32 }
+impl Corner {
+    /// Without enough room it's less smooth, and only then smaller. A half round end is a circle's.
+    fn new(radius: f32, w: f32, h: f32) -> Self {
+        let half = (w.min(h) / 2.0).max(0.0);
+        let r = radius.min(half);
+        let more = if r > 0.0 { SMOOTH.min(half / r - 1.0) } else { 0.0 };
+        // Halfway round it's where the circle would be.
+        Corner { reach: r * (1.0 + more), power: if more > 0.0 { -std::f32::consts::LN_2 / (-(1.0 - std::f32::consts::FRAC_1_SQRT_2) / (1.0 + more)).ln_1p() } else { 2.0 } }
+    }
+    /// Distance to the edge, less than 0 inside, from where the corner begins on both edges.
+    #[inline]
+    fn edge(&self, x: f32, y: f32) -> f32 {
+        if x <= 0.0 || y <= 0.0 { return x.max(y) - self.reach; }
+        if self.power == 2.0 { return (x * x + y * y).sqrt() - self.reach; }
+        // How far out it is as the curve counts, and how fast that changes there. That's never faster than the distance.
+        let most = x.max(y);
+        let q = x.min(y) / most;
+        let a = q.powf(self.power - 1.0);
+        let sum = 1.0 + q * a;
+        let root = sum.powf(1.0 / self.power);
+        let (out, fast) = (most * root, root * (1.0 + a * a).sqrt() / sum);
+        // Far inside there's no nearest edge to speak of, only a value that mustn't jump.
+        (out - self.reach) / (1.0 + (fast - 1.0) * (2.0 * out / self.reach).min(1.0))
+    }
+    /// How far out a row `y` out can go before the curve counts more than `reach + d`. For an edge at most that near, or that far, it's a safe limit. Below 0 if it's past that all along.
+    fn until(&self, y: f32, d: f32) -> f32 { let r = self.reach + d; if y <= 0.0 { r } else if y >= r { -1.0 } else { r * (1.0 - (y / r).powf(self.power)).powf(1.0 / self.power) } }
+}
+/// Distance to the edge of a rounded rectangle.
 #[inline]
-fn edge(px: f32, py: f32, r: [f32; 4], radius: f32) -> f32 {
+fn edge(px: f32, py: f32, r: [f32; 4], c: Corner) -> f32 {
     let (hx, hy) = (r[2] / 2.0, r[3] / 2.0);
-    let (x, y) = ((px - r[0] - hx).abs() - hx + radius, (py - r[1] - hy).abs() - hy + radius);
-    let (a, b) = (x.max(0.0), y.max(0.0));
-    (a * a + b * b).sqrt() + x.max(y).min(0.0) - radius
+    c.edge((px - r[0] - hx).abs() - hx + c.reach, (py - r[1] - hy).abs() - hy + c.reach)
 }
 
-fn draw(p: &Painter, q: &Quad, out: &mut [u32], width: usize, area: [i32; 4]) {
+/// Where a rectangle that nothing shines through covers all of every pixel in a row.
+fn hidden(q: &Quad, py: f32) -> (i32, i32) {
+    let (r, c, reach) = (q.rect, q.clip, Corner::new(q.radius, q.rect[2], q.rect[3]).reach.max(1.0));
+    let y = (py - r[1]).min(r[1] + r[3] - py);
+    if y < 1.0 || py - 0.5 < c[1] || py + 0.5 > c[3] { return (0, 0); }
+    let x = if y < reach { reach } else { 1.0 };
+    ((r[0] + x).max(c[0]).ceil() as i32, (r[0] + r[2] - x).min(c[2]).floor() as i32)
+}
+
+/// `next` is what's drawn over it right away. `smooth` is for one that isn't at its own size.
+fn draw(p: &Painter, q: &Quad, next: Option<&Quad>, out: &mut [u32], width: usize, area: [i32; 4], smooth: bool) {
     let (r, c) = (q.rect, q.clip);
     let x0 = (r[0].max(c[0]).floor() as i32).max(area[0]);
     let y0 = (r[1].max(c[1]).floor() as i32).max(area[1]);
@@ -284,42 +341,77 @@ fn draw(p: &Painter, q: &Quad, out: &mut [u32], width: usize, area: [i32; 4]) {
     let a = q.color[3] as u32;
     let pre = |v: u8| v as u32 * a / 255;
     let col = [pre(q.color[2]), pre(q.color[1]), pre(q.color[0]), a];
-    let radius = q.radius.min(r[2] / 2.0).min(r[3] / 2.0);
+    // A shadow is as wide as its blur around what throws it.
+    let i = if q.kind == Kind::Shadow { [r[0] + q.line, r[1] + q.line, r[2] - q.line * 2.0, r[3] - q.line * 2.0] } else { r };
+    let corner = Corner::new(q.radius, i[2], i[3]);
+    // What throws the shadow usually hides most of it.
+    let over_it = next.filter(|n| q.kind == Kind::Shadow && n.kind == Kind::Rect && n.color[3] == 255 && n.line == 0.0);
     for y in y0..y1 {
         let row = &mut out[y as usize * width..][..width];
         let py = y as f32 + 0.5;
         match q.kind {
             Kind::Rect => {
-                // Only the ends of a row need the exact sum.
-                let near = radius.max(q.line) + 1.0;
-                let plain = py - r[1] > near && r[1] + r[3] - py > near;
-                let (ia, ib) = if plain || (radius == 0.0 && q.line == 0.0 && r[1].fract() == 0.0 && r[3].fract() == 0.0) { ((r[0] + if plain { 1.0 + q.line } else { 0.0 }).ceil() as i32, (r[0] + r[2] - if plain { 1.0 + q.line } else { 0.0 }).floor() as i32) } else { ((r[0] + near).ceil() as i32, if q.line == 0.0 && py - r[1] > 1.0 && r[1] + r[3] - py > 1.0 { (r[0] + r[2] - near).floor() as i32 } else { i32::MIN }) };
-                let mut x = x0;
-                while x < x1 {
+                let cover = |d: f32| { let k = (0.5 - d).clamp(0.0, 1.0); if q.line > 0.0 { k.min((d + q.line + 0.5).clamp(0.0, 1.0)) } else { k } };
+                // Only near the ends does a row need the exact sum, and before them there's nothing. Between them it's the same all along.
+                let v = (py - r[1] - r[3] / 2.0).abs() - r[3] / 2.0 + corner.reach;
+                let near = if v > 0.0 { corner.reach - corner.until(v, -0.5 - q.line).max(0.0) } else { 0.5 + q.line };
+                let none = if v > 0.0 { corner.reach - corner.until(v, 0.5) } else { 0.0 };
+                let mid = (cover(v - corner.reach) * 256.0) as u32;
+                let (from, to) = (x0.max((r[0] + none - 1.0).floor() as i32), x1.min((r[0] + r[2] - none + 1.0).ceil() as i32));
+                let (ia, ib) = ((r[0] + near).ceil() as i32, (r[0] + r[2] - near).floor() as i32);
+                let mut x = from;
+                while x < to {
                     if x >= ia && x < ib {
-                        let end = ib.min(x1);
-                        if q.line == 0.0 { if a == 255 { row[x as usize..end as usize].fill(col[0] | col[1] << 8 | col[2] << 16 | 255 << 24); } else { let m = scaled(col, 256); for d in &mut row[x as usize..end as usize] { *d = mix(*d, m); } } }
+                        let end = ib.min(to);
+                        let part = &mut row[x as usize..end as usize];
+                        if mid == 256 && a == 255 { part.fill(col[0] | col[1] << 8 | col[2] << 16 | 255 << 24); } else if mid > 0 { let m = scaled(col, mid); for d in part { *d = mix(*d, m); } }
                         x = end;
                         continue;
                     }
-                    let d = edge(x as f32 + 0.5, py, r, radius);
-                    let mut k = (0.5 - d).clamp(0.0, 1.0);
-                    if q.line > 0.0 { k = k.min((d + q.line + 0.5).clamp(0.0, 1.0)); }
-                    if k > 0.0 { over(&mut row[x as usize], col, (k * 256.0) as u32); }
+                    let k = (cover(edge(x as f32 + 0.5, py, r, corner)) * 256.0) as u32;
+                    if k > 0 { over(&mut row[x as usize], col, k); }
                     x += 1;
                 }
             }
             Kind::Shadow => {
-                let i = [r[0] + q.line, r[1] + q.line, r[2] - q.line * 2.0, r[3] - q.line * 2.0];
-                let cover = |x: i32| { let k = (0.5 - edge(x as f32 + 0.5, py, i, q.radius) / q.line * 0.5).clamp(0.0, 1.0); (k * k * (3.0 - 2.0 * k) * 256.0) as u32 };
+                let cover = |x: i32| { let k = (0.5 - edge(x as f32 + 0.5, py, i, corner) / q.line * 0.5).clamp(0.0, 1.0); (k * k * (3.0 - 2.0 * k) * 256.0) as u32 };
                 // Between the corners a row is as far from the edge all along.
-                let (mid, half) = (i[0] + i[2] / 2.0, i[2] / 2.0 - q.radius + ((py - i[1] - i[3] / 2.0).abs() - i[3] / 2.0 + q.radius).min(0.0));
-                let (ia, ib) = if half > 1.0 { ((mid - half).ceil() as i32, (mid + half).floor() as i32) } else { (0, 0) };
-                let (ia, ib) = (ia.clamp(x0, x1), ib.clamp(x0, x1));
-                for x in (x0..ia).chain(ib.max(ia)..x1) { let k = cover(x); if k > 0 { over(&mut row[x as usize], col, k); } }
-                if ia < ib { let k = cover(ia); if k > 0 { let m = scaled(col, k); for d in &mut row[ia as usize..ib as usize] { *d = mix(*d, m); } } }
+                let deep = i[3] / 2.0 - (py - i[1] - i[3] / 2.0).abs();
+                let near = if deep < corner.reach { corner.reach } else { deep.min(q.line) };
+                let (ia, ib) = if i[2] / 2.0 - near > 1.0 { ((i[0] + near).ceil() as i32, (i[0] + i[2] - near).floor() as i32) } else { (0, 0) };
+                let (ha, hb) = over_it.map_or((x1, x1), |n| hidden(n, py));
+                let (ha, hb) = if ha < hb { (ha.clamp(x0, x1), hb.clamp(x0, x1)) } else { (x1, x1) };
+                for (from, to) in [(x0, ha), (hb, x1)] {
+                    let (a, b) = (ia.clamp(from, to), ib.clamp(from, to));
+                    for x in (from..a).chain(b.max(a)..to) { let k = cover(x); if k > 0 { over(&mut row[x as usize], col, k); } }
+                    if a < b { let k = cover(a); if k > 0 { let m = scaled(col, k); for d in &mut row[a as usize..b as usize] { *d = mix(*d, m); } } }
+                }
             }
             Kind::Apart => if let Some(i) = p.find(q.apart) { stretch(i, q, &mut row[x0 as usize..x1 as usize], x0, py, a + (a >> 7)); },
+            // Between the pixels of a glyph or an icon, and with nothing around it. It moves by less than a pixel then.
+            Kind::Mask | Kind::Picture if smooth => {
+                let t = if q.kind == Kind::Mask { &p.masks } else { &p.pictures };
+                let (w, h, n) = (q.uv[2] as usize, q.uv[3] as i32, t.bytes);
+                let line = |y: i32| if (0..h).contains(&y) { &t.data[((q.uv[1] as usize + y as usize) * t.size as usize + q.uv[0] as usize) * n..][..w * n] } else { &[] };
+                let v = (py - r[1]) * q.uv[3] / r[3] - 0.5;
+                let (up, down, fy) = (line(v.floor() as i32), line(v.floor() as i32 + 1), ((v - v.floor()) * 256.0) as u32);
+                let step = q.uv[2] / r[2];
+                for x in x0..x1 {
+                    let u = (x as f32 + 0.5 - r[0]) * step - 0.5;
+                    // Before the first one it's -1, which is none of them either.
+                    let (l, fx) = (u.floor() as i32 as usize, ((u - u.floor()) * 256.0) as u32);
+                    let m = l.wrapping_add(1);
+                    if q.kind == Kind::Mask {
+                        let at = |s: &[u8], i: usize| s.get(i).map_or(0, |b| *b as u32);
+                        let m = between(between(at(up, l), at(up, m), fx), between(at(down, l), at(down, m), fx), fy);
+                        if m > 0 { over(&mut row[x as usize], col, m + (m >> 7)); }
+                    } else {
+                        let at = |s: &[u8], i: usize| s.as_chunks::<4>().0.get(i).map_or(0, |b| u32::from_ne_bytes(*b));
+                        let c = between(between(at(up, l), at(up, m), fx), between(at(down, l), at(down, m), fx), fy);
+                        if c > 0 { over(&mut row[x as usize], [c & 255, c >> 8 & 255, c >> 16 & 255, c >> 24], a + (a >> 7)); }
+                    }
+                }
+            }
             Kind::Mask | Kind::Picture => {
                 let (sx, sy) = (q.uv[2] / r[2], q.uv[3] / r[3]);
                 let v = (q.uv[1] + ((py - r[1]) * sy).clamp(0.0, q.uv[3] - 1.0)) as usize;
@@ -352,18 +444,131 @@ mod blend_tests {
         } } }
     }
     #[test]
-    fn a_shadow_is_even_between_its_corners() {
-        let q = Quad { rect: [2.5, 1.0, 90.0, 60.0], clip: [0.0, 0.0, 100.0, 64.0], uv: [0.0; 4], color: [0, 0, 0, 200], radius: 9.0, line: 12.0, kind: Kind::Shadow, apart: 0 };
+    fn a_shadow_is_even_between_its_corners() { for (radius, blur) in [(9.0, 12.0), (2.0, 6.0), (9.0, 4.0)] {
+        let q = Quad { rect: [14.5 - blur, 13.0 - blur, 66.0 + blur * 2.0, 36.0 + blur * 2.0], clip: [0.0, 0.0, 100.0, 64.0], uv: [0.0; 4], color: [0, 0, 0, 200], radius, line: blur, kind: Kind::Shadow, apart: 0 };
         let p = Painter::new("Sans");
         let mut v = vec![u32::MAX; 6400];
-        draw(&p, &q, &mut v, 100, [0, 0, 100, 64]);
+        draw(&p, &q, None, &mut v, 100, [0, 0, 100, 64], false);
         let i = [14.5, 13.0, 66.0, 36.0];
         for y in 1..61 { for x in 3..92 {
-            let k = (0.5 - edge(x as f32 + 0.5, y as f32 + 0.5, i, 9.0) / 12.0 * 0.5).clamp(0.0, 1.0);
+            let k = (0.5 - edge(x as f32 + 0.5, y as f32 + 0.5, i, Corner::new(radius, i[2], i[3])) / blur * 0.5).clamp(0.0, 1.0);
             let mut want = u32::MAX;
             over(&mut want, [0, 0, 0, 200], (k * k * (3.0 - 2.0 * k) * 256.0) as u32);
-            assert!((want & 255).abs_diff(v[y * 100 + x] & 255) <= 1, "{x},{y}");
+            let inside = (x as f32) >= q.rect[0].floor() && (x as f32) < (q.rect[0] + q.rect[2]).ceil() && (y as f32) >= q.rect[1].floor() && (y as f32) < (q.rect[1] + q.rect[3]).ceil();
+            assert!((if inside { want & 255 } else { 255 }).abs_diff(v[y * 100 + x] & 255) <= 1, "{radius} {blur} {x},{y}");
         } }
+        }
+    }
+}
+
+#[cfg(test)]
+mod shadow_tests {
+    use super::*;
+    #[test]
+    fn what_hides_a_shadow_looks_the_same_over_it() {
+        let mut p = Painter::new("Sans");
+        for (radius, alpha, moved) in [(16.0, 255, false), (16.0, 200, false), (0.0, 255, false), (50.0, 255, true), (16.0, 255, true)] {
+            p.begin(200.0, 160.0);
+            p.clip = [0.0, 0.0, 170.0, 130.0];
+            p.shadow([30.0, 36.0, 120.0, 100.0], radius, 20.0, [0, 0, 0, 102]);
+            p.rect([30.0, 30.0, 120.0, 100.0], radius, [90, 80, 70, alpha]);
+            let m = if moved { Moved { scale: 0.97, from: (150.0, 30.0), ink: 1.0 } } else { Moved { scale: 1.0, from: (0.0, 0.0), ink: 1.0 } };
+            let (mut quick, mut slow) = (vec![u32::MAX; 32000], vec![u32::MAX; 32000]);
+            let area = [0, 0, 200, 160];
+            p.draw_moved(&mut quick, 200, area, &m);
+            for q in &p.quads { draw(&p, &m.quad(q), None, &mut slow, 200, area, true); }
+            assert!(quick == slow, "{radius} {alpha} {moved}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod corner_tests {
+    use super::*;
+    const SIZE: usize = 160;
+    fn quad(rect: [f32; 4], radius: f32, line: f32) -> Quad { Quad { rect, clip: [0.0, 0.0, SIZE as f32, SIZE as f32], uv: [0.0; 4], color: [255; 4], radius, line, kind: Kind::Rect, apart: 0 } }
+    fn drawn(q: &Quad) -> Vec<f64> { let mut v = vec![0; SIZE * SIZE]; draw(&Painter::new("Sans"), q, None, &mut v, SIZE, [0, 0, SIZE as i32, SIZE as i32], false); v.iter().map(|c| (c >> 24) as f64 / 255.0).collect() }
+    /// The formula of the design language, by itself.
+    fn inside(x: f64, y: f64, r: [f64; 4], radius: f64, smooth: f64) -> bool {
+        let e = (1.0 + smooth) * radius;
+        let p = 2f64.ln() / -(1.0 - 0.29289 / (1.0 + smooth)).ln();
+        let of = |a: f64, from: f64, len: f64| { let a = (a - from).min(from + len - a); (a >= 0.0).then(|| ((e - a) / e).max(0.0)) };
+        matches!((of(x, r[0], r[2]), of(y, r[1], r[3])), (Some(u), Some(v)) if u.powf(p) + v.powf(p) <= 1.0)
+    }
+    /// How much of each pixel is inside.
+    fn exact(r: [f32; 4], radius: f64, smooth: f64) -> Vec<f64> {
+        const N: usize = 12;
+        let r = r.map(f64::from);
+        (0..SIZE * SIZE).map(|i| (0..N * N).filter(|n| inside((i % SIZE) as f64 + (0.5 + (n % N) as f64) / N as f64, (i / SIZE) as f64 + (0.5 + (n / N) as f64) / N as f64, r, radius, smooth)).count() as f64 / (N * N) as f64).collect()
+    }
+    fn most(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max) }
+
+    #[test]
+    fn corners_are_the_superellipse_everywhere() {
+        // Antialiasing by distance is off by this much at most, at a circle as well.
+        const FINE: f64 = 0.09;
+        for (r, radius) in [([8.0, 8.0, 140.0, 130.0], 16.0), ([8.0, 8.0, 140.0, 130.0], 32.0), ([3.25, 5.5, 120.0, 90.0], 20.0), ([8.0, 8.0, 100.0, 34.0], 10.0)] {
+            assert!(most(&drawn(&quad(r, radius, 0.0)), &exact(r, radius as f64, 0.45)) < FINE, "{r:?} {radius}");
+        }
+        // A circle's corner isn't it.
+        let r = [8.0, 8.0, 140.0, 130.0];
+        assert!(most(&drawn(&quad(r, 32.0, 0.0)), &exact(r, 32.0, 0.0)) > 0.4);
+        // Less room: 12 of 30 leaves 0.25 for smoothing. None at all leaves a half round end, and never more than that.
+        let r = [8.0, 8.0, 100.0, 30.0];
+        assert!(most(&drawn(&quad(r, 12.0, 0.0)), &exact(r, 12.0, 0.25)) < FINE);
+        for radius in [15.0, 40.0, 999.0] { assert!(most(&drawn(&quad(r, radius, 0.0)), &exact(r, 15.0, 0.0)) < FINE, "{radius}"); }
+    }
+
+    #[test]
+    fn an_outline_is_as_wide_all_round() {
+        for (radius, line) in [(16.0f32, 1.0f32), (32.0, 2.0), (40.0, 12.0)] {
+            let (r, c) = ([5.0, 5.0, 150.0, 150.0], Corner::new(radius, 150.0, 150.0));
+            let v = drawn(&quad(r, radius, line));
+            // Its inner edge is as far from the outer one as it's wide, all along.
+            for i in 0..=400 {
+                let u = i as f32 / 400.0 * c.reach;
+                let (x, y) = (5.0 + c.reach - u, 5.0 + c.reach - c.until(u, 0.0).max(0.0));
+                let (gx, gy) = ((u / c.reach).powf(c.power - 1.0), (c.until(u, 0.0).max(0.0) / c.reach).powf(c.power - 1.0));
+                let n = gx.hypot(gy);
+                let d = edge(x + gx / n * line, y + gy / n * line, r, c) + line;
+                assert!(d.abs() < 0.12, "{radius} {line}: {d}");
+            }
+            // Nor does it reach out of the shape.
+            let fill = drawn(&quad(r, radius, 0.0));
+            assert!(v.iter().zip(&fill).all(|(o, f)| *o <= f + 0.005));
+        }
+    }
+
+    #[test]
+    fn rows_are_the_same_as_pixel_by_pixel() {
+        for (r, radius) in [([8.0, 8.0, 140.0, 130.0], 32.0), ([3.3, 5.6, 20.4, 90.1], 10.0), ([10.0, 10.0, 24.0, 24.0], 12.0), ([10.5, 10.5, 60.0, 1.0], 0.0), ([10.0, 10.0, 3.0, 3.0], 1.5)] { for line in [0.0, 1.0, 1.9, 12.0] {
+            let (q, c) = (quad(r, radius, line), Corner::new(radius, r[2], r[3]));
+            let v = drawn(&q);
+            for (i, got) in v.iter().enumerate() {
+                let (x, y) = (i % SIZE, i / SIZE);
+                let d = edge(x as f32 + 0.5, y as f32 + 0.5, r, c);
+                let on = (x as f32) < r[0] + r[2] && (x + 1) as f32 > r[0] && (y as f32) < r[1] + r[3] && (y + 1) as f32 > r[1];
+                let k = if on { (0.5 - d).clamp(0.0, 1.0).min(if line > 0.0 { (d + line + 0.5).clamp(0.0, 1.0) } else { 1.0 }) } else { 0.0 };
+                assert!((k as f64 - got).abs() < 0.02, "{r:?} {radius} {line} at {x},{y}: {got} for {k}");
+            }
+        } }
+    }
+
+    #[test]
+    fn a_frame_at_its_own_size_is_the_same_and_a_smaller_one_stays_at_its_corner() {
+        let mut p = Painter::new("Sans");
+        p.begin(SIZE as f32, SIZE as f32);
+        p.rect([20.0, 20.0, 100.0, 100.0], 16.0, [40, 40, 40, 255]);
+        let s = Style { size: 14 * 64, bold: false, mono: false };
+        let l = p.line("Menu 菜单", s);
+        p.text(&l, s, 30.0, 60.0, [255; 4]);
+        let area = [0, 0, SIZE as i32, SIZE as i32];
+        let show = |m: Option<Moved>| { let mut v = vec![0u32; SIZE * SIZE]; match m { Some(m) => p.draw_moved(&mut v, SIZE, area, &m), None => p.draw(&mut v, SIZE, area) } v };
+        assert!(show(Some(Moved { scale: 1.0, from: (20.0, 20.0), ink: 1.0 })) == show(None));
+        let box_of = |v: &[u32]| { let on = |i: &usize| v[*i] >> 24 > 127; let i: Vec<_> = (0..v.len()).filter(on).collect(); let x = i.iter().map(|i| i % SIZE); (x.clone().min().unwrap(), i[0] / SIZE, x.max().unwrap() + 1, i[i.len() - 1] / SIZE + 1) };
+        for (from, want) in [((20.0, 20.0), (20, 20, 114, 114)), ((120.0, 20.0), (26, 20, 120, 114)), ((20.0, 120.0), (20, 26, 114, 120))] { assert_eq!(box_of(&show(Some(Moved { scale: 0.94, from, ink: 0.4 }))), want); }
+        let bright = |ink: f32| show(Some(Moved { scale: 0.96, from: (20.0, 20.0), ink })).iter().map(|c| c & 255).max().unwrap();
+        assert!(bright(0.0) == 40 && bright(0.4) > 80 && bright(0.4) < 150 && bright(1.0) > 200);
     }
 }
 

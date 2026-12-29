@@ -3,6 +3,7 @@
 
 pub mod edit;
 pub mod el;
+pub mod design;
 pub mod fade;
 pub mod font;
 pub mod gpu;
