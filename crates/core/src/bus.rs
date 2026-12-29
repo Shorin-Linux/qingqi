@@ -1,5 +1,5 @@
-//! As much of D-Bus as the portal needs, from systemd's library. It's loaded when used, so the file manager
-//! itself never has it in memory.
+//! As much of D-Bus as portals need, to be one or to ask one, from systemd's library. It's loaded when used, so whoever
+//! doesn't need it never has it in memory.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::{null, null_mut};
@@ -27,6 +27,10 @@ api! {
     sd_bus_open_user(*mut P) -> c_int;
     sd_bus_add_fallback(P, *mut P, S, Handler, P) -> c_int;
     sd_bus_add_match(P, *mut P, S, Handler, P) -> c_int;
+    sd_bus_get_unique_name(P, *mut S) -> c_int;
+    sd_bus_message_new_method_call(P, *mut P, S, S, S, S) -> c_int;
+    sd_bus_call(P, P, u64, P, *mut P) -> c_int;
+    sd_bus_flush_close_unref(P) -> P;
     sd_bus_slot_unref(P) -> P;
     sd_bus_request_name(P, S, u64) -> c_int;
     sd_bus_release_name(P, S) -> c_int;
@@ -54,7 +58,9 @@ api! {
     sd_bus_message_open_container(P, c_char, S) -> c_int;
     sd_bus_message_close_container(P) -> c_int;
 }
-fn api() -> &'static Api { static A: OnceLock<Api> = OnceLock::new(); A.get_or_init(|| Api::load().unwrap_or_else(|| { eprintln!("bowu: 找不到 libsystemd.so.0"); std::process::exit(1) })) }
+fn loaded() -> Option<&'static Api> { static A: OnceLock<Option<Api>> = OnceLock::new(); A.get_or_init(Api::load).as_ref() }
+/// Without a connection there's nothing to call this for, and that's only there with the library.
+fn api() -> &'static Api { loaded().expect("libsystemd") }
 
 fn check(n: c_int) -> Result<c_int, String> { if n < 0 { Err(std::io::Error::from_raw_os_error(-n).to_string()) } else { Ok(n) } }
 fn string(s: S) -> String { if s.is_null() { String::new() } else { unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned() } }
@@ -140,17 +146,38 @@ pub struct Bus<T> { bus: P, state: *mut (T, fn(&mut T, Msg) -> Took) }
 impl<T> Bus<T> {
     pub fn new(path: &CStr, state: T, on: fn(&mut T, Msg) -> Took) -> Result<Self, String> {
         let mut bus = null_mut();
-        check(unsafe { (api().sd_bus_open_user)(&mut bus) })?;
-        // Both live until the program ends.
+        let lib = loaded().ok_or("找不到 libsystemd.so.0")?;
+        check(unsafe { (lib.sd_bus_open_user)(&mut bus) })?;
+        // Both live until the program ends, or somebody closes this.
         let state = Box::into_raw(Box::new((state, on)));
         check(unsafe { (api().sd_bus_add_fallback)(bus, null_mut(), path.as_ptr(), call::<T>, state.cast()) })?;
         Ok(Bus { bus, state })
     }
     /// Has the handler told when a program leaves the bus, as the signal NameOwnerChanged.
     pub fn watch(&self, name: &str) -> Option<Watch> {
-        let rule = CString::new(format!("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{name}',arg2=''")).ok()?;
+        self.hear(&format!("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{name}',arg2=''"))
+    }
+    /// Has the handler told of what this rule is about.
+    pub fn hear(&self, rule: &str) -> Option<Watch> {
+        let rule = CString::new(rule).ok()?;
         let mut slot = null_mut();
         check(unsafe { (api().sd_bus_add_match)(self.bus, &mut slot, rule.as_ptr(), call::<T>, self.state.cast()) }).ok().map(|_| Watch(slot))
+    }
+    /// What we're called on it.
+    pub fn name(&self) -> String { let mut s: S = null(); unsafe { (api().sd_bus_get_unique_name)(self.bus, &mut s); } string(s) }
+    /// Calls somebody and waits for the answer: who, which object, which interface and what.
+    pub fn ask(&self, [who, path, of, what]: [&CStr; 4], f: impl FnOnce(&Msg)) -> Result<Msg, String> {
+        let (mut m, mut r) = (null_mut(), null_mut());
+        check(unsafe { (api().sd_bus_message_new_method_call)(self.bus, &mut m, who.as_ptr(), path.as_ptr(), of.as_ptr(), what.as_ptr()) })?;
+        let m = Msg(m);
+        f(&m);
+        check(unsafe { (api().sd_bus_call)(self.bus, m.0, 0, null_mut(), &mut r) })?;
+        Ok(Msg(r))
+    }
+    /// For whoever doesn't stay until the program ends.
+    pub fn close(self) {
+        // SAFETY: nothing calls the handler any more once the connection is gone.
+        unsafe { (api().sd_bus_flush_close_unref)(self.bus); drop(Box::from_raw(self.state)); }
     }
     pub fn own(&self, name: &CStr) -> Result<(), String> { check(unsafe { (api().sd_bus_request_name)(self.bus, name.as_ptr(), 0) }).map(drop) }
     pub fn disown(&self, name: &CStr) { unsafe { (api().sd_bus_release_name)(self.bus, name.as_ptr()); } }
