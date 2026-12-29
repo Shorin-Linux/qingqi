@@ -233,21 +233,73 @@ fn preview(path: &CStr, px: u32, high: u32, most: u32) -> Option<Drawn> {
         i.format = RGBA;
         let mut d = vec![0u8; i.w as usize * i.h as usize * 4];
         if finish(&mut i, null_mut(), d.as_mut_ptr(), 0, null_mut()) == 0 { return None; }
-        let b = call!(p, c"gdk_pixbuf_new_from_data", (*const u8, c_int, c_int, c_int, c_int, c_int, c_int, P, P) -> P, d.as_ptr(), 0, 1, 8, i.w as c_int, i.h as c_int, i.w as c_int * 4, null_mut(), null_mut());
+        scaled(&p, &g, &d, (i.w, i.h), px, high)
+    }
+}
+
+/// Pixels as RGBA, brought to the size they're wanted in.
+/// # Safety
+/// The two have to be gdk-pixbuf and GObject.
+unsafe fn scaled(p: &Lib, g: &Lib, d: &[u8], full: (u32, u32), px: u32, high: u32) -> Option<Drawn> {
+    if d.len() != full.0 as usize * full.1 as usize * 4 { return None; }
+    // SAFETY: the types are those in gdk-pixbuf's headers, and the bytes outlive what's made of them.
+    unsafe {
+        let b = call!(p, c"gdk_pixbuf_new_from_data", (*const u8, c_int, c_int, c_int, c_int, c_int, c_int, P, P) -> P, d.as_ptr(), 0, 1, 8, full.0 as c_int, full.1 as c_int, full.0 as c_int * 4, null_mut(), null_mut());
         if b.is_null() { return None; }
-        let (w, h) = fit((i.w, i.h), px, high);
+        let (w, h) = fit(full, px, high);
         const BILINEAR: c_int = 2;
-        let t = if (w, h) == (i.w, i.h) { null_mut() } else { call!(p, c"gdk_pixbuf_scale_simple", (P, c_int, c_int, c_int) -> P, b, w as c_int, h as c_int, BILINEAR) };
-        let out = bytes(&p, if t.is_null() { b } else { t });
+        let t = if (w, h) == full { null_mut() } else { call!(p, c"gdk_pixbuf_scale_simple", (P, c_int, c_int, c_int) -> P, b, w as c_int, h as c_int, BILINEAR) };
+        let out = bytes(p, if t.is_null() { b } else { t });
         if !t.is_null() { call!(g, c"g_object_unref", (P), t); }
         call!(g, c"g_object_unref", (P), b);
         let (w, h, out) = out?;
-        Some((w, h, (i.w, i.h), out))
+        Some((w, h, full, out))
+    }
+}
+
+/// A small JPEG XL, which is what the icons of the repositories' programs are. gdk-pixbuf would start a program for each. It needs libjxl for that itself.
+fn jxl(path: &CStr, px: u32, high: u32, most: u32) -> Option<Drawn> {
+    /// The beginning of libjxl's `JxlBasicInfo`, and room for more than all of it.
+    #[repr(C)]
+    struct Info { container: c_int, w: u32, h: u32, rest: [u32; 125] }
+    #[repr(C)]
+    struct Format { channels: u32, kind: c_int, endian: c_int, align: usize }
+    const RGBA: Format = Format { channels: 4, kind: 2, endian: 0, align: 0 };
+    /// What it answers: there's a size, it wants to know where to put the pixels, and they're all there.
+    const SIZE: c_int = 0x40;
+    const ROOM: c_int = 5;
+    const DONE: c_int = 0x1000;
+    let (l, p, g) = (Lib::open(c"libjxl.so")?, Lib::open(c"libgdk_pixbuf-2.0.so.0")?, Lib::open(c"libgobject-2.0.so.0")?);
+    let mut b = vec![];
+    std::fs::File::open(std::ffi::OsStr::from_bytes(path.to_bytes())).ok()?.take(4 << 20).read_to_end(&mut b).ok()?;
+    // SAFETY: the types are those in libjxl's headers. What's read and where it's written to outlive the decoder.
+    unsafe {
+        let next = l.get::<unsafe extern "C" fn(P) -> c_int>(c"JxlDecoderProcessInput")?;
+        let info = l.get::<unsafe extern "C" fn(P, *mut Info) -> c_int>(c"JxlDecoderGetBasicInfo")?;
+        let into = l.get::<unsafe extern "C" fn(P, *const Format, *mut u8, usize) -> c_int>(c"JxlDecoderSetImageOutBuffer")?;
+        let give = l.get::<unsafe extern "C" fn(P, *const u8, usize) -> c_int>(c"JxlDecoderSetInput")?;
+        let tell = l.get::<unsafe extern "C" fn(P, c_int) -> c_int>(c"JxlDecoderSubscribeEvents")?;
+        let free = l.get::<unsafe extern "C" fn(P)>(c"JxlDecoderDestroy")?;
+        let d = call!(l, c"JxlDecoderCreate", (P) -> P, null_mut());
+        if d.is_null() { return None; }
+        let (mut i, mut out) = (Info { container: 0, w: 0, h: 0, rest: [0; 125] }, vec![]);
+        let mut ok = tell(d, SIZE | DONE) == 0 && give(d, b.as_ptr(), b.len()) == 0;
+        while ok {
+            match next(d) {
+                SIZE => { ok = info(d, &mut i) == 0 && (1..=most).contains(&i.w) && (1..=most).contains(&i.h); if ok { out = vec![0u8; i.w as usize * i.h as usize * 4]; } }
+                ROOM => ok = !out.is_empty() && into(d, &RGBA, out.as_mut_ptr(), out.len()) == 0,
+                DONE => break,
+                _ => ok = false,
+            }
+        }
+        free(d);
+        if ok { scaled(&p, &g, &out, (i.w, i.h), px, high) } else { None }
     }
 }
 
 fn read(path: &CStr, px: u32, high: u32, quick: bool) -> Option<Drawn> {
     if path.to_bytes().ends_with(b".png") && (quick || path.to_bytes().windows(12).any(|w| w == b"/thumbnails/")) && let Some(d) = preview(path, px, high, if quick { 4096 } else { 2048 }) { return Some(d); }
+    if quick && path.to_bytes().ends_with(b".jxl") && let Some(d) = jxl(path, px, high, 1024) { return Some(d); }
     let (p, g) = (Lib::open(c"libgdk_pixbuf-2.0.so.0")?, Lib::open(c"libgobject-2.0.so.0")?);
     // SAFETY: as above, for gdk-pixbuf.
     unsafe {
@@ -309,5 +361,27 @@ mod tests {
         assert_eq!([of(2, 3, 20, 20, false), of(2, 3, 28, 28, false), of(2, 3, 6, 6, false), of(2, 3, 24, 9, false), of(0, 9, 4, 4, false), of(1 << 16, 1 << 16, 4, 4, true), of(1 << 31, 1 << 31, 0x100, 0x100, false), of(1 << 20, 1, 4 << 20, 4 << 20, false), of(1, 1, u32::MAX, 9, false)], [None; 9]);
         let [w, h] = cut([6016 * 2, 3384 * 2]);
         assert!(w as usize * h as usize * 4 <= MOST && w > 5000);
+    }
+    #[test]
+    fn a_small_jpeg_xl_is_drawn_here() {
+        // Eight by four: red on the left, and on the right blue that's half there.
+        const PICTURE: [u8; 43] = [255, 10, 24, 112, 176, 18, 8, 0, 16, 0, 124, 0, 75, 24, 139, 21, 194, 73, 67, 162, 76, 165, 3, 0, 76, 205, 205, 5, 68, 0, 200, 191, 254, 170, 201, 255, 244, 247, 97, 0, 0, 0, 0];
+        let d = std::env::temp_dir().join(format!("bowu-jxl-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = |n: &str, b: &[u8]| { let p = d.join(n); std::fs::write(&p, b).unwrap(); std::ffi::CString::new(p.into_os_string().into_encoded_bytes()).unwrap() };
+        let good = p("a.jxl", &PICTURE);
+        // It's only there where gdk-pixbuf can read them too.
+        let there = Lib::open(c"libjxl.so").is_some();
+        let (one, half) = (jxl(&good, 8, 8, 64), jxl(&good, 4, 4, 64));
+        // Larger than wanted, cut off, something else, and nothing.
+        let none = [jxl(&good, 8, 8, 7), jxl(&p("b.jxl", &PICTURE[..20]), 8, 8, 64), jxl(&p("c.jxl", b"<svg/>"), 8, 8, 64), jxl(c"/nowhere.jxl", 8, 8, 64)];
+        std::fs::remove_dir_all(&d).ok();
+        assert!(none.iter().all(Option::is_none));
+        if !there { return; }
+        let (w, h, full, b) = one.unwrap();
+        assert_eq!((w, h, full, b.len()), (8, 4, (8, 4), 128));
+        // As the screen wants them: blue comes first, and what's see-through is darker.
+        assert_eq!((&b[..4], &b[28..32]), (&[0, 0, 255, 255][..], &[128, 0, 0, 128][..]));
+        assert_eq!(half.map(|x| (x.0, x.1)), Some((4, 2)));
     }
 }
