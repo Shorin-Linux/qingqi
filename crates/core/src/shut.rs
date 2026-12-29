@@ -51,6 +51,16 @@ pub fn shut_in(n: Needs) {
     seccomp(n);
 }
 
+/// Has `c` keep away from everything outside that isn't a file: it can't send signals there, nor reach any server that listens
+/// without a path, which is where X is. It can still do all else, also begin a jail of its own.
+#[allow(dead_code)]
+pub fn apart(c: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    if std::fs::metadata("/usr/bin/bwrap").is_ok_and(|m| m.mode() & 0o4000 != 0) { return; }
+    // SAFETY: only system calls, as it's for no files.
+    unsafe { c.pre_exec(|| { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); landlock(Needs::Programs); Ok(()) }); }
+}
+
 /// The version there is, or less than 1.
 fn version() -> i64 { unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<Rules>(), 0, 1) } }
 
