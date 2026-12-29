@@ -12,9 +12,15 @@ pub struct Design {
     /// Meanwhile what's written on it goes from this visible to fully visible.
     pub ink: f32, pub ink_from: f32,
     /// One that closes shrinks for this long, to this size, while what's written on it fades away.
-    pub close: f32, pub close_to: f32,
+    pub close: f32, pub close_to: f32, /** All of it fades, and not only what's written on it. */ pub close_all: bool,
+    /// The text that explains something the pointer rests on.
+    pub hint: Hint,
 }
-impl Design { const AGREED: Self = Design { smoothing: 0.45, open: 0.13, open_from: 0.94, open_ease: [0.22, 1.0, 0.36, 1.0], ink: 0.08, ink_from: 0.4, close: 0.07, close_to: 0.96 }; }
+/// How long the pointer has to rest, how fast the text comes in, and how it's set: its corners, its size, the height of a line, the
+/// room around it, how wide it gets, how far it is from what it's about and from the window's edges, and its shadow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hint { pub after: f32, pub fade: f32, pub radius: f32, pub text: f32, pub line: f32, pub pad: (f32, f32), pub widest: f32, pub gap: f32, pub edge: f32, pub shadow: f32 }
+impl Design { const AGREED: Self = Design { smoothing: 0.45, open: 0.13, open_from: 0.94, open_ease: [0.22, 1.0, 0.36, 1.0], ink: 0.08, ink_from: 0.4, close: 0.07, close_to: 0.96, close_all: false, hint: Hint { after: 0.35, fade: 0.1, radius: 10.0, text: 12.0, line: 18.0, pad: (11.0, 7.0), widest: 300.0, gap: 6.0, edge: 8.0, shadow: 20.0 } }; }
 impl Default for Design { fn default() -> Self { Self::AGREED } }
 
 /// The most time one frame moves things by. After a slow one they go on from where they were seen.
@@ -38,7 +44,7 @@ pub(crate) fn closes() -> bool { motion() && get().close > 0.0 }
 pub(crate) fn closing(from: (f32, f32), t: f32) -> Option<(f32, f32)> { let d = get(); (t < d.close).then(|| { let f = part(t, d.close); (from.0 * (1.0 - (1.0 - d.close_to) * f), from.1 * (1.0 - f)) }) }
 
 /// The curve CSS calls `cubic-bezier`.
-fn bezier([x1, y1, x2, y2]: [f32; 4], x: f32) -> f32 {
+pub(crate) fn bezier([x1, y1, x2, y2]: [f32; 4], x: f32) -> f32 {
     if x >= 1.0 { return 1.0; }
     let at = |a: f32, b: f32, t: f32| { let u = 1.0 - t; 3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t };
     let (mut low, mut high) = (0.0, 1.0);

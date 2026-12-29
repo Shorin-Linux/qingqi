@@ -13,7 +13,7 @@ pub type Color = [u8; 4];
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Cut { /** Runs past its box. */ No, End, Middle, /** In the folders of a path, and only then in the name at its end. */ Path, /** Up to this many lines. */ Wrap(usize) }
 #[derive(Clone)]
-pub struct Text { pub text: String, pub size: f32, pub bold: bool, pub mono: bool, pub color: Color, pub cut: Cut, pub center: bool, /** Points per line, or 0 for the font's own. */ pub line: f32 }
+pub struct Text { pub text: String, pub size: f32, pub bold: bool, pub mono: bool, pub color: Color, pub cut: Cut, pub center: bool, /** Its lines end at the right edge. */ pub end: bool, /** Points per line, or 0 for the font's own. */ pub line: f32 }
 
 /// A text field's contents, and where they ended up.
 #[derive(Clone)]
@@ -22,7 +22,7 @@ pub struct Field { pub text: String, hint: String, size: f32, color: Color, dim:
 /// `S` is what a press does: the program's own command type, so a frame needs no boxed closures.
 #[derive(Clone)]
 pub struct El<S> {
-    pub key: String, pub label: String, pub action: Option<S>, pub text: Option<Text>, pub pic: Option<(Rc<Pixels>, Color)>, pub field: Option<Box<Field>>, pub kids: Vec<El<S>>,
+    pub key: String, pub label: String, /** What explains it while the pointer rests on it, see `hint`. */ pub hint: Option<Box<str>>, pub action: Option<S>, pub text: Option<Text>, pub pic: Option<(Rc<Pixels>, Color)>, pub field: Option<Box<Field>>, pub kids: Vec<El<S>>,
     row: bool, w: Option<f32>, h: Option<f32>, full: (bool, bool), max_h: f32, grow: f32, gap: f32, /** Left, top, right, bottom. */ pad: Rect, center: (bool, bool),
     /// Out of the flow: distances from the left, top, right and bottom.
     pin: Option<[Option<f32>; 4]>,
@@ -35,11 +35,11 @@ pub struct El<S> {
 }
 
 pub fn el<S>() -> El<S> {
-    El { key: String::new(), label: String::new(), action: None, text: None, pic: None, field: None, kids: vec![], row: false, w: None, h: None, full: (false, false), max_h: f32::MAX, grow: 0.0, gap: 0.0, pad: [0.0; 4], center: (false, false), pin: None, fill: [0; 4], hover: None, press: None, border: None, shadow: 0.0, radius: 0.0, shown: 1.0, scroll: None, content: 0.0, rect: [0.0; 4] }
+    El { key: String::new(), label: String::new(), hint: None, action: None, text: None, pic: None, field: None, kids: vec![], row: false, w: None, h: None, full: (false, false), max_h: f32::MAX, grow: 0.0, gap: 0.0, pad: [0.0; 4], center: (false, false), pin: None, fill: [0; 4], hover: None, press: None, border: None, shadow: 0.0, radius: 0.0, shown: 1.0, scroll: None, content: 0.0, rect: [0.0; 4] }
 }
 pub fn col<S>() -> El<S> { el() }
 pub fn row<S>() -> El<S> { El { row: true, ..el() } }
-pub fn text<S>(t: impl Into<String>, size: f32, color: Color) -> El<S> { El { text: Some(Text { text: t.into(), size, bold: false, mono: false, color, cut: Cut::No, center: false, line: 0.0 }), ..el() } }
+pub fn text<S>(t: impl Into<String>, size: f32, color: Color) -> El<S> { El { text: Some(Text { text: t.into(), size, bold: false, mono: false, color, cut: Cut::No, center: false, end: false, line: 0.0 }), ..el() } }
 
 pub fn picture<S>(p: Option<Rc<Pixels>>, size: f32, tint: Color) -> El<S> { El { pic: p.map(|p| (p, tint)), ..el() }.size(size, size) }
 pub fn field<S>(e: &TextEdit, hint: &str, size: f32, color: Color, dim: Color, select: Color) -> El<S> {
@@ -62,6 +62,8 @@ impl<S> El<S> {
 
     pub fn key(mut self, k: impl Into<String>) -> Self { self.key = k.into(); self }
     pub fn label(mut self, k: impl Into<String>) -> Self { self.label = k.into(); self }
+    /// It needs a key of its own.
+    pub fn hint(mut self, t: impl Into<Box<str>>) -> Self { self.hint = Some(t.into()).filter(|t: &Box<str>| !t.is_empty()); self }
     pub fn on_press(mut self, a: S) -> Self { self.action = Some(a); self }
     pub fn child(mut self, k: El<S>) -> Self { self.kids.push(k); self }
     pub fn children(mut self, k: impl IntoIterator<Item = El<S>>) -> Self { self.kids.extend(k); self }
@@ -99,12 +101,13 @@ impl<S> El<S> {
     /// In the user's fixed-width font.
     pub fn mono(mut self) -> Self { if let Some(t) = &mut self.text { t.mono = true; } self }
     pub fn cut(mut self, c: Cut) -> Self { if let Some(t) = &mut self.text { t.cut = c; } self }
+    pub fn text_end(mut self) -> Self { if let Some(t) = &mut self.text { t.end = true; } self }
     pub fn text_center(mut self) -> Self { if let Some(t) = &mut self.text { t.center = true; } self }
 
     /// Only to look at: presses go to what's below, and what was under the pointer stays lit.
     pub fn still(mut self, hot: &str) -> Self {
         if let Some(h) = self.hover.take() && !hot.is_empty() && self.key == hot { self.fill = h; }
-        self.action = None;
+        (self.action, self.hint) = (None, None);
         self.key.clear();
         if let Some(f) = &mut self.field { f.focused = false; }
         self.kids = self.kids.into_iter().map(|k| k.still(hot)).collect();
@@ -138,6 +141,9 @@ impl<S> El<S> {
         };
         (if w.is_nan() { (nw + pw).min(room) } else { w }, self.h.unwrap_or(nh + ph).min(self.max_h))
     }
+
+    /// How high it wants to be when it's this wide.
+    pub fn high(&self, p: &mut Painter, k: f32, w: f32) -> f32 { self.measure(p, k, w).1 }
 
     /// How wide each child of a row is. Growing ones share what the others leave.
     fn across(&self, p: &mut Painter, k: f32, room: f32, share: bool) -> Vec<f32> {
@@ -217,7 +223,7 @@ impl<S> El<S> {
             let (mut up, mut high) = p.fonts.line(st);
             if t.line > 0.0 { up += (t.line * k - high) / 2.0; high = t.line * k; }
             for (i, l) in fitted(p, &t.text, st, r[2] - (self.pad[0] + self.pad[2]) * k, t.cut).iter().enumerate() {
-                p.text(l, st, r[0] + self.pad[0] * k + if t.center { ((r[2] - l.width) / 2.0).max(0.0) } else { 0.0 }, r[1] + self.pad[1] * k + up + high * i as f32, t.color);
+                p.text(l, st, r[0] + self.pad[0] * k + if t.center { ((r[2] - l.width) / 2.0).max(0.0) } else if t.end { (r[2] - (self.pad[0] + self.pad[2]) * k - l.width).max(0.0) } else { 0.0 }, r[1] + self.pad[1] * k + up + high * i as f32, t.color);
             }
         }
         if let Some((i, tint)) = &self.pic { p.picture(i, r, *tint); }

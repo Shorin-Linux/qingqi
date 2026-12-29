@@ -279,12 +279,14 @@ impl Window {
             let Some(look) = design::closing(l.look, l.gone).filter(|_| motion() && l.shown.epoch == p.epoch) else { return false };
             let k = l.shown.size.0 as f32 / l.shown.points.0;
             l.waiting = true;
-            show(g, q, &l.sheet, &mut l.shown, p, Some(moved(look, l.from, k)), first).is_some()
+            let mut m = moved(look, l.from, k);
+            if design::get().close_all { (m.all, m.ink) = (m.ink, 1.0); }
+            show(g, q, &l.sheet, &mut l.shown, p, Some(m), first).is_some()
         });
     }
 }
 
-fn moved((scale, ink): (f32, f32), from: (f32, f32), k: f32) -> Moved { Moved { scale, from: ((from.0 + AROUND) * k, (from.1 + AROUND) * k), ink } }
+fn moved((scale, ink): (f32, f32), from: (f32, f32), k: f32) -> Moved { Moved { scale, from: ((from.0 + AROUND) * k, (from.1 + AROUND) * k), ink, all: 1.0 } }
 
 /// Puts it on the screen. `new` when its place or size may be.
 fn show(g: &GlobalList, q: &QueueHandle<Window>, on: &Sheet, s: &mut Shown, p: &mut Painter, by: Option<Moved>, new: bool) -> Option<()> {

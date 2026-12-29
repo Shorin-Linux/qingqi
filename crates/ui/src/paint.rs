@@ -232,9 +232,9 @@ impl Painter {
     fn find(&self, id: u32) -> Option<&Rc<Pixels>> { self.apart.iter().find(|p| p.id == id) }
 }
 
-/// A frame that's shown larger or smaller than it is. `scale` is around the point `from`, which stays where it is, and `ink` is how visible text and pictures are.
+/// A frame that's shown larger or smaller than it is. `scale` is around the point `from`, which stays where it is, and `ink` is how visible text and pictures are, and `all` everything.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Moved { pub scale: f32, pub from: (f32, f32), pub ink: f32 }
+pub struct Moved { pub scale: f32, pub from: (f32, f32), pub ink: f32, pub all: f32 }
 impl Moved {
     fn quad(&self, q: &Quad) -> Quad {
         let (k, (x, y)) = (self.scale, self.from);
@@ -242,7 +242,8 @@ impl Moved {
         q.rect = [x + (q.rect[0] - x) * k, y + (q.rect[1] - y) * k, q.rect[2] * k, q.rect[3] * k];
         q.clip = [x + (q.clip[0] - x) * k, y + (q.clip[1] - y) * k, x + (q.clip[2] - x) * k, y + (q.clip[3] - y) * k];
         (q.radius, q.line) = (q.radius * k, q.line * k);
-        if !matches!(q.kind, Kind::Rect | Kind::Shadow) { q.color[3] = (q.color[3] as f32 * self.ink) as u8; }
+        let on = if matches!(q.kind, Kind::Rect | Kind::Shadow) { self.all } else { self.ink * self.all };
+        if on < 1.0 { q.color[3] = (q.color[3] as f32 * on) as u8; }
         q
     }
 }
@@ -492,7 +493,7 @@ mod shadow_tests {
             p.clip = [0.0, 0.0, 170.0, 130.0];
             p.shadow([30.0, 36.0, 120.0, 100.0], radius, 20.0, [0, 0, 0, 102]);
             p.rect([30.0, 30.0, 120.0, 100.0], radius, [90, 80, 70, alpha]);
-            let m = if moved { Moved { scale: 0.97, from: (150.0, 30.0), ink: 1.0 } } else { Moved { scale: 1.0, from: (0.0, 0.0), ink: 1.0 } };
+            let m = if moved { Moved { scale: 0.97, from: (150.0, 30.0), ink: 1.0, all: 1.0 } } else { Moved { scale: 1.0, from: (0.0, 0.0), ink: 1.0, all: 1.0 } };
             let (mut quick, mut slow) = (vec![u32::MAX; 32000], vec![u32::MAX; 32000]);
             let area = [0, 0, 200, 160];
             p.draw_moved(&mut quick, 200, area, &m);
@@ -603,10 +604,10 @@ mod corner_tests {
         p.text(&l, s, 30.0, 60.0, [255; 4]);
         let area = [0, 0, SIZE as i32, SIZE as i32];
         let show = |m: Option<Moved>| { let mut v = vec![0u32; SIZE * SIZE]; match m { Some(m) => p.draw_moved(&mut v, SIZE, area, &m), None => p.draw(&mut v, SIZE, area) } v };
-        assert!(show(Some(Moved { scale: 1.0, from: (20.0, 20.0), ink: 1.0 })) == show(None));
+        assert!(show(Some(Moved { scale: 1.0, from: (20.0, 20.0), ink: 1.0, all: 1.0 })) == show(None));
         let box_of = |v: &[u32]| { let on = |i: &usize| v[*i] >> 24 > 127; let i: Vec<_> = (0..v.len()).filter(on).collect(); let x = i.iter().map(|i| i % SIZE); (x.clone().min().unwrap(), i[0] / SIZE, x.max().unwrap() + 1, i[i.len() - 1] / SIZE + 1) };
-        for (from, want) in [((20.0, 20.0), (20, 20, 114, 114)), ((120.0, 20.0), (26, 20, 120, 114)), ((20.0, 120.0), (20, 26, 114, 120))] { assert_eq!(box_of(&show(Some(Moved { scale: 0.94, from, ink: 0.4 }))), want); }
-        let bright = |ink: f32| show(Some(Moved { scale: 0.96, from: (20.0, 20.0), ink })).iter().map(|c| c & 255).max().unwrap();
+        for (from, want) in [((20.0, 20.0), (20, 20, 114, 114)), ((120.0, 20.0), (26, 20, 120, 114)), ((20.0, 120.0), (20, 26, 114, 120))] { assert_eq!(box_of(&show(Some(Moved { scale: 0.94, from, ink: 0.4, all: 1.0 }))), want); }
+        let bright = |ink: f32| show(Some(Moved { scale: 0.96, from: (20.0, 20.0), ink, all: 1.0 })).iter().map(|c| c & 255).max().unwrap();
         assert!(bright(0.0) == 40 && bright(0.4) > 80 && bright(0.4) < 150 && bright(1.0) > 200);
     }
 }

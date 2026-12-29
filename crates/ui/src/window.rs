@@ -390,6 +390,8 @@ impl Window {
     /// Whether there has been nothing to see of it yet.
     pub fn is_early(&self) -> bool { self.early }
     /// Pixels per point.
+    /// In points.
+    pub fn size(&self) -> (f32, f32) { (self.size.0 as f32, self.size.1 as f32) }
     pub fn scale(&self) -> f32 { self.scale as f32 / 120.0 }
     /// The name by which another program can put its windows on this one, as in what `run` takes as `parent`. Asked for by the first call, and there a moment later.
     pub fn name(&mut self) -> Option<&str> {
