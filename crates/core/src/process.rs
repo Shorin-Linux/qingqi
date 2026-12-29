@@ -91,6 +91,13 @@ impl TempDir {
         }
     }
     pub fn path(&self) -> &Path { &self.0 }
+    /// Removes those in `dir` whose programs were killed. The name says whose it was.
+    pub fn sweep(dir: &Path) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let whose = e.file_name().to_str().and_then(|n| n.strip_prefix(".bowu-")?.split('-').next()?.parse::<u32>().ok());
+            if whose.is_some_and(|p| !Path::new("/proc").join(p.to_string()).exists()) && e.file_type().is_ok_and(|t| t.is_dir()) { drop(TempDir(e.path())); }
+        }
+    }
 }
 
 impl Drop for TempDir {
@@ -118,6 +125,22 @@ mod tests {
     impl Read for Bits<'_> { fn read(&mut self, b: &mut [u8]) -> io::Result<usize> { let n = self.1.min(self.0.len()).min(b.len()); b[..n].copy_from_slice(&self.0[..n]); self.0 = &self.0[n..]; Ok(n) } }
     fn all(b: &[u8], step: usize) -> (Vec<String>, String) { let v = RefCell::new(vec![]); let t = lines(Bits(b, step), &|l: &str| v.borrow_mut().push(l.to_owned())); (v.into_inner(), t) }
 
+    #[test]
+    fn what_a_killed_one_left_goes() {
+        let d = tempfile::tempdir().unwrap();
+        let mine = TempDir::new(d.path()).unwrap();
+        // No process has a number as high.
+        for n in [".bowu-4194305-0", ".bowu-4194305-1/in", ".bowu-x-1", ".bowu", "bowu-4194305-0"] { std::fs::create_dir_all(d.path().join(n)).unwrap(); }
+        std::fs::write(d.path().join(".bowu-4194305-1/in/file"), "x").unwrap();
+        std::fs::set_permissions(d.path().join(".bowu-4194305-1/in"), std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
+        std::os::unix::fs::symlink(d.path().join(".bowu-x-1"), d.path().join(".bowu-4194305-2")).unwrap();
+        TempDir::sweep(d.path());
+        let mut left: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().path()).collect();
+        left.sort();
+        let mut want = vec![mine.path().to_owned(), d.path().join(".bowu"), d.path().join(".bowu-4194305-2"), d.path().join(".bowu-x-1"), d.path().join("bowu-4194305-0")];
+        want.sort();
+        assert_eq!(left, want);
+    }
     #[test]
     fn what_programs_usually_print() {
         let t = "first\n 10%\r 20%\r100%\r\n\n中文\nnot ended";
