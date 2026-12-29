@@ -96,12 +96,12 @@ impl Dispatch<XdgPopup, u64> for Window {
 }
 impl Dispatch<ExtBackgroundEffectManagerV1, ()> for Window {
     fn event(s: &mut Self, _: &ExtBackgroundEffectManagerV1, e: ext_background_effect_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let ext_background_effect_manager_v1::Event::Capabilities { flags } = e { s.blurs = matches!(flags, WEnum::Value(c) if c.contains(Capability::Blur)); s.light = true; }
+        if let ext_background_effect_manager_v1::Event::Capabilities { flags } = e { s.blurs = matches!(flags, WEnum::Value(c) if c.contains(Capability::Blur)); s.redraw_popups(); }
     }
 }
 impl Dispatch<WlCallback, u64> for Window { fn event(s: &mut Self, _: &WlCallback, _: wayland_client::protocol::wl_callback::Event, id: &u64, _: &Connection, _: &QueueHandle<Self>) {
-    // The next step of a motion comes with it.
-    if let Some(o) = s.popup(*id) { o.waiting = false; s.light |= o.opens.is_some(); } else if let Some(l) = s.leaving.iter_mut().find(|l| l.sheet.key == *id) { l.waiting = false; s.light = true; }
+    // The next step of a motion comes with it, and what has changed since the last frame.
+    if let Some(o) = s.popup(*id) { o.waiting = false; s.light |= o.opens.is_some() || o.dirty; } else if let Some(l) = s.leaving.iter_mut().find(|l| l.sheet.key == *id) { l.waiting = false; s.light = true; }
 } }
 impl Dispatch<WpFractionalScaleV1, u64> for Window {
     fn event(s: &mut Self, _: &WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, id: &u64, _: &Connection, _: &QueueHandle<Self>) {
@@ -117,6 +117,11 @@ impl Window {
     pub(super) fn want_blur(&mut self) {
         if design::get().ground >= 1.0 || self.effects.is_some() { return; }
         self.effects = self.globals.bind(&self.q, 1..=1, ()).ok().zip(self.globals.bind(&self.q, 4..=6, ()).ok());
+    }
+    /// Whoever offered it may be gone.
+    pub(super) fn check_blur(&mut self) {
+        if self.globals.contents().with_list(|l| l.iter().any(|g| g.interface == ExtBackgroundEffectManagerV1::interface().name)) { return; }
+        if let Some((m, _)) = self.effects.take() { m.destroy(); self.blurs = false; self.redraw_popups(); }
     }
     /// Draws only what's open over the window again.
     pub fn redraw_popups(&mut self) { self.light = true; for o in &mut self.popups { o.dirty = true; } }

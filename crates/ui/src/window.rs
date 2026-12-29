@@ -133,7 +133,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Window {
     fn event(s: &mut Self, r: &wl_registry::WlRegistry, e: wl_registry::Event, _: &GlobalListContents, _: &Connection, q: &QueueHandle<Self>) {
         match e {
             wl_registry::Event::Global { name, interface, version } if interface == "wl_seat" => s.add_seat(r, name, version, q),
-            wl_registry::Event::GlobalRemove { name } => { s.seats.retain(|x| x.0 != name); s.active = 0; }
+            wl_registry::Event::GlobalRemove { name } => { s.seats.retain(|x| x.0 != name); s.active = 0; s.check_blur(); }
             _ => {}
         }
     }
