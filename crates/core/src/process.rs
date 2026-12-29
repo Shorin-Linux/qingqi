@@ -78,6 +78,43 @@ pub fn bytes_read(pid: u32) -> u64 {
     std::fs::read_to_string(format!("/proc/{pid}/io")).ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("rchar: ")?.parse().ok())).unwrap_or(0)
 }
 
+/// How deep folders are gone into. What's further down is brought up first, so that no number of them takes all handles or the stack.
+const DEEP: usize = 32;
+/// Removes a folder with all that's in it, however deep that goes and whatever it doesn't allow, as what others have made may be. It's done by the folders' handles, so no link is ever followed, not even one that's put there meanwhile.
+pub fn remove(dir: &Path) -> io::Result<()> {
+    use rustix::fs::{AtFlags, CWD, Dir, Mode, OFlags, openat, renameat, unlinkat};
+    use rustix::io::Errno;
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    let is = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let open = |at: BorrowedFd, n: &CStr| -> io::Result<OwnedFd> {
+        let f = openat(at, n, is | OFlags::PATH, Mode::empty())?;
+        // The handle's own path leads to nothing else.
+        if rustix::fs::fstat(&f)?.st_mode & 0o700 != 0o700 { std::fs::set_permissions(format!("/proc/self/fd/{}", f.as_raw_fd()), std::fs::Permissions::from_mode(0o700))?; }
+        Ok(openat(&f, c".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?)
+    };
+    fn names(d: &OwnedFd) -> io::Result<Vec<CString>> { let mut v = vec![]; for e in Dir::read_from(d)? { let e = e?; if !matches!(e.file_name().to_bytes(), b"." | b"..") { v.push(e.file_name().to_owned()); } } Ok(v) }
+    type Open<'a> = &'a dyn Fn(BorrowedFd, &CStr) -> io::Result<OwnedFd>;
+    fn clear(top: &OwnedFd, d: &OwnedFd, deep: usize, next: &mut usize, open: Open) -> io::Result<()> {
+        for n in names(d)? {
+            match unlinkat(d, &n, AtFlags::empty()) { Ok(()) | Err(Errno::NOENT) => continue, Err(Errno::ISDIR | Errno::PERM) => {} Err(e) => return Err(e.into()) }
+            if deep < DEEP { clear(top, &open(d.as_fd(), &n)?, deep + 1, next, open)?; unlinkat(d, &n, AtFlags::REMOVEDIR)?; continue; }
+            // It has to allow being moved.
+            drop(open(d.as_fd(), &n)?);
+            *next += 1;
+            renameat(d, &n, top, format!(".bowu-up-{next}"))?;
+        }
+        Ok(())
+    }
+    let name = CString::new(dir.as_os_str().as_bytes())?;
+    let top = open(CWD, &name)?;
+    let mut next = 0;
+    // What was brought up is there the next time.
+    loop { let had = next; clear(&top, &top, 0, &mut next, &open)?; if next == had { break; } }
+    Ok(unlinkat(CWD, &name, AtFlags::REMOVEDIR)?)
+}
+
 /// A hidden folder for unfinished work, next to where the result goes. Removed when dropped.
 #[derive(Debug)]
 pub struct TempDir(PathBuf);
@@ -101,18 +138,8 @@ impl TempDir {
 }
 
 impl Drop for TempDir {
-    fn drop(&mut self) {
-        // Moved into place, usually.
-        if !self.0.exists() || std::fs::remove_dir_all(&self.0).is_ok() { return; }
-        // An archive can hold folders that don't allow removing what's in them.
-        fn open(d: &Path) {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).ok();
-            for e in std::fs::read_dir(d).into_iter().flatten().flatten() { if e.file_type().is_ok_and(|t| t.is_dir()) { open(&e.path()); } }
-        }
-        open(&self.0);
-        std::fs::remove_dir_all(&self.0).ok();
-    }
+    // Moved into place, usually.
+    fn drop(&mut self) { remove(&self.0).ok(); }
 }
 
 #[cfg(test)]
@@ -140,6 +167,34 @@ mod tests {
         let mut want = vec![mine.path().to_owned(), d.path().join(".bowu"), d.path().join(".bowu-4194305-2"), d.path().join(".bowu-x-1"), d.path().join("bowu-4194305-0")];
         want.sort();
         assert_eq!(left, want);
+    }
+    /// However deep it is and whatever it doesn't allow, and nothing where a link leads.
+    #[test]
+    fn all_of_a_folder_goes() {
+        use rustix::fs::{Mode, OFlags, mkdirat, openat};
+        let d = tempfile::tempdir().unwrap();
+        let (top, away) = (d.path().join("top"), d.path().join("away"));
+        std::fs::create_dir_all(away.join("in")).unwrap();
+        std::fs::write(away.join("in/file"), "x").unwrap();
+        for deep in [3, 40, 20_000] {
+            std::fs::create_dir_all(top.join("a/b")).unwrap();
+            std::fs::write(top.join("a/b/c"), "x").unwrap();
+            for l in ["l", "a/l", "a/b/l"] { std::os::unix::fs::symlink(&away, top.join(l)).unwrap(); }
+            let mut at = std::os::fd::OwnedFd::from(std::fs::File::open(&top).unwrap());
+            for n in 0..deep {
+                mkdirat(&at, "d", Mode::RWXU).unwrap();
+                let next = openat(&at, "d", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
+                if n % 7 == 0 { rustix::fs::symlinkat(&away, &next, "l").unwrap(); }
+                if n % 5 == 0 { rustix::fs::fchmod(&at, Mode::empty()).unwrap(); }
+                at = next;
+            }
+            std::fs::set_permissions(top.join("a/b"), std::os::unix::fs::PermissionsExt::from_mode(0)).ok();
+            remove(&top).unwrap();
+            assert!(top.symlink_metadata().is_err());
+        }
+        std::os::unix::fs::symlink(&away, &top).unwrap();
+        assert!(remove(&top).is_err() && remove(&d.path().join("no")).is_err());
+        assert_eq!(std::fs::read(away.join("in/file")).unwrap(), b"x");
     }
     #[test]
     fn what_programs_usually_print() {
