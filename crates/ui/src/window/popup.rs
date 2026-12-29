@@ -119,7 +119,7 @@ impl Window {
     pub(super) fn close_popups(&mut self, from: usize, seen: bool) {
         while self.popups.len() > from && let Some(mut o) = self.popups.pop() {
             let look = o.opens.map_or(Some((1.0, 1.0)), design::opening).unwrap_or((1.0, 1.0));
-            if seen && motion() && let Some(place) = o.there && let Some((sheet, _, true)) = o.after.take_if(|a| a.1 == place) && let Some(shown) = o.shown.take() {
+            if seen && design::closes() && let Some(place) = o.there && let Some((sheet, _, true)) = o.after.take_if(|a| a.1 == place) && let Some(shown) = o.shown.take() {
                 self.leaving.push(Leaving { sheet, shown, from: corner(o.at, o.side, place), look, gone: 0.0, last: Instant::now(), waiting: false });
                 self.light = true;
             }
@@ -199,7 +199,7 @@ impl Window {
 
     /// Prepares what takes over when a popup closes. It's on the window, as the popup's own parent may close with it, and exactly in its place.
     fn prepare(&mut self, i: usize) {
-        let Some(place) = self.popups[i].there.filter(|p| motion() && self.popups[i].after.as_ref().is_none_or(|a| a.1 != *p)) else { return };
+        let Some(place) = self.popups[i].there.filter(|p| design::closes() && self.popups[i].after.as_ref().is_none_or(|a| a.1 != *p)) else { return };
         let how = self.shell.create_positioner(&self.q, ());
         how.set_size(place[2] as i32, place[3] as i32);
         how.set_anchor_rect(0, 0, 1, 1);

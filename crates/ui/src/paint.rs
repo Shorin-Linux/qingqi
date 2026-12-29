@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::design::SMOOTH;
+use crate::design;
 use crate::font::{Fonts, Glyph, Style};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -86,18 +86,22 @@ pub struct Painter {
     shown: HashMap<u32, Option<[f32; 4]>>,
     /// Changes when a place in an atlas may mean something else than before.
     pub epoch: u32,
+    /// The corners the last frame had.
+    smooth: f32,
     /// How often the atlas ran out in a row, and which one it was.
     full: Option<bool>, tight: [u8; 2],
 }
 
 impl Painter {
-    pub fn new(family: &str) -> Self { Painter { quads: vec![], fonts: Fonts::new(family), masks: Atlas::new(512, 1), pictures: Atlas::new(512, 4), clip: [0.0; 4], apart: vec![], spots: HashMap::new(), lines: HashMap::new(), fits: HashMap::new(), epoch: 0, shown: HashMap::new(), full: None, tight: [0; 2] } }
+    pub fn new(family: &str) -> Self { Painter { quads: vec![], fonts: Fonts::new(family), masks: Atlas::new(512, 1), pictures: Atlas::new(512, 4), clip: [0.0; 4], apart: vec![], spots: HashMap::new(), lines: HashMap::new(), fits: HashMap::new(), epoch: 0, smooth: design::get().smoothing, shown: HashMap::new(), full: None, tight: [0; 2] } }
 
     /// Starts a frame, forgetting text the last one didn't show.
     pub fn begin(&mut self, w: f32, h: f32) {
         self.lines.retain(|_, l| std::mem::take(&mut l.1));
         self.fits.retain(|_, f| std::mem::take(&mut f.used));
         self.start(w, h);
+        // All of them look different then, though they're where they were.
+        if self.smooth != design::get().smoothing { self.smooth = design::get().smoothing; self.epoch += 1; }
     }
     /// The same for something beside the window, whose text is still needed.
     pub fn start(&mut self, w: f32, h: f32) {
@@ -292,7 +296,7 @@ impl Corner {
     fn new(radius: f32, w: f32, h: f32) -> Self {
         let half = (w.min(h) / 2.0).max(0.0);
         let r = radius.min(half);
-        let more = if r > 0.0 { SMOOTH.min(half / r - 1.0) } else { 0.0 };
+        let more = if r > 0.0 { design::get().smoothing.min(half / r - 1.0) } else { 0.0 };
         // Halfway round it's where the circle would be.
         Corner { reach: r * (1.0 + more), power: if more > 0.0 { -std::f32::consts::LN_2 / (-(1.0 - std::f32::consts::FRAC_1_SQRT_2) / (1.0 + more)).ln_1p() } else { 2.0 } }
     }
@@ -520,8 +524,26 @@ mod corner_tests {
     }
 
     #[test]
+    fn corners_are_as_smooth_as_asked() {
+        const FINE: f64 = 0.09;
+        let r = [8.0, 8.0, 140.0, 130.0];
+        let mut p = Painter::new("Sans");
+        for smooth in [0.0, 0.45, 1.0] {
+            design::set(design::Design { smoothing: smooth, ..Default::default() });
+            for radius in [8.0f32, 16.0, 32.0] { assert!(most(&drawn(&quad(r, radius, 0.0)), &exact(r, radius as f64, smooth as f64)) < FINE, "{smooth} {radius}"); }
+            // What's on screen doesn't count any more.
+            let before = p.epoch;
+            for _ in 0..2 { p.begin(9.0, 9.0); assert_eq!(p.epoch, before + 1); }
+        }
+        design::set(design::Design { smoothing: 0.0, ..Default::default() });
+        let c = Corner::new(16.0, 140.0, 130.0);
+        assert_eq!((c.reach, c.power, c.edge(3.0, 4.0)), (16.0, 2.0, 5.0 - 16.0));
+        design::set(Default::default());
+    }
+
+    #[test]
     fn an_outline_is_as_wide_all_round() {
-        for (radius, line) in [(16.0f32, 1.0f32), (32.0, 2.0), (40.0, 12.0)] {
+        for smooth in [0.0, 0.45, 1.0] { design::set(design::Design { smoothing: smooth, ..Default::default() }); for (radius, line) in [(16.0f32, 1.0f32), (32.0, 2.0), (40.0, 12.0)] {
             let (r, c) = ([5.0, 5.0, 150.0, 150.0], Corner::new(radius, 150.0, 150.0));
             let v = drawn(&quad(r, radius, line));
             // Its inner edge is as far from the outer one as it's wide, all along.
@@ -531,12 +553,13 @@ mod corner_tests {
                 let (gx, gy) = ((u / c.reach).powf(c.power - 1.0), (c.until(u, 0.0).max(0.0) / c.reach).powf(c.power - 1.0));
                 let n = gx.hypot(gy);
                 let d = edge(x + gx / n * line, y + gy / n * line, r, c) + line;
-                assert!(d.abs() < 0.12, "{radius} {line}: {d}");
+                assert!(d.abs() < if smooth > 0.5 { 0.2 } else { 0.12 }, "{radius} {line}: {d}");
             }
             // Nor does it reach out of the shape.
             let fill = drawn(&quad(r, radius, 0.0));
             assert!(v.iter().zip(&fill).all(|(o, f)| *o <= f + 0.005));
-        }
+        } }
+        design::set(Default::default());
     }
 
     #[test]

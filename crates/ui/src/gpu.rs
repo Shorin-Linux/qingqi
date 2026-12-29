@@ -255,7 +255,7 @@ impl Gpu {
             let (w, h) = (self.size.0 as f32, self.size.1 as f32);
             d.cmd_set_viewport(self.cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: w, height: h, min_depth: 0.0, max_depth: 1.0 }]);
             d.cmd_set_scissor(self.cmd, 0, &[area]);
-            d.cmd_push_constants(self.cmd, self.layout, vk::ShaderStageFlags::VERTEX, 0, &[w, h, crate::design::SMOOTH].map(f32::to_ne_bytes).concat());
+            d.cmd_push_constants(self.cmd, self.layout, vk::ShaderStageFlags::VERTEX, 0, &[w, h, crate::design::get().smoothing].map(f32::to_ne_bytes).concat());
             if !p.quads.is_empty() { d.cmd_bind_vertex_buffers(self.cmd, 0, &[self.buffer.0], &[0]); 
                 // Everything up to the next picture of its own goes at once.
                 let (mut from, mut now) = (0, 0);
