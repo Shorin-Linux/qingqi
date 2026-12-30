@@ -105,14 +105,14 @@ impl Painter {
         self.lines.retain(|_, l| std::mem::take(&mut l.1));
         self.fits.retain(|_, f| std::mem::take(&mut f.used));
         self.start(w, h);
-        // All of them look different then, though they're where they were.
-        if self.smooth != design::get().smoothing { self.smooth = design::get().smoothing; self.epoch += 1; }
     }
     /// The same for something beside the window, whose text is still needed.
     pub fn start(&mut self, w: f32, h: f32) {
         self.quads.clear();
         self.apart.clear();
         self.lifted.clear();
+        // All of the corners look different then, though they're where they were.
+        if self.smooth != design::get().smoothing { self.smooth = design::get().smoothing; self.epoch += 1; }
         self.clip = [0.0, 0.0, w, h];
         for a in [&mut self.masks, &mut self.pictures] { if a.size == 0 { a.resize(512); } }
         match self.full.take() {
