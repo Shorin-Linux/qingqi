@@ -138,6 +138,8 @@ impl Watch {
     }
     /// Whether there's more to hear.
     fn stirs(&self) -> bool { rustix::io::ioctl_fionread(&self.fd).is_ok_and(|n| n > 0) }
+    /// Watches where they are by now, and says whether nothing happened to them meanwhile. That it no longer watches something is told as well, and means nothing.
+    fn settled(&mut self, paths: &[PathBuf]) -> bool { self.follow(paths); self.hear(); self.due.is_none() }
     /// When to read them again. Not as long as one is being written: it tells when that's done.
     pub fn next(&self) -> Option<Instant> { self.due.filter(|_| self.open.is_empty()) }
     /// Reads them again once it's time. True if everything has to be drawn anew.
@@ -145,7 +147,7 @@ impl Watch {
         if self.next().is_none_or(|t| t > now) { return false; }
         self.due = None;
         // Before it's read, so nothing happens in between.
-        self.follow(&super::paths());
+        if !self.settled(&super::paths()) { return false; }
         // What comes while it's read is heard of next, and read then.
         super::load_unless(|| self.stirs())
     }
@@ -212,6 +214,21 @@ mod tests {
         std::fs::remove_file(&own).unwrap();
         std::fs::remove_file(&all).unwrap();
         assert_eq!((look(&mut f), f.over(base)), (Some(vec![]), base));
+    }
+    /// With its folder there, the one above is no longer watched. That's no reason not to read it.
+    #[test]
+    fn a_folder_and_its_file_come_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = [dir.path().join("new").join(FILE)];
+        let mut w = Watch { fd: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).unwrap(), ways: vec![], due: None, open: vec![] };
+        w.follow(&p);
+        std::fs::create_dir(p[0].parent().unwrap()).unwrap();
+        std::fs::write(&p[0], "menu-open-ms = 1").unwrap();
+        w.hear();
+        assert!(w.due.take().is_some());
+        assert!(w.settled(&p) && !w.stirs());
+        std::fs::write(&p[0], "menu-open-ms = 2").unwrap();
+        assert!(!w.settled(&p));
     }
     /// The system's two, then the user's two. A mistake leaves what the one before it says.
     #[test]
