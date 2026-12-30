@@ -178,7 +178,9 @@ impl Area {
         let s = self.edit.shown().0;
         let l = self.line(p, r.clone(), &s);
         let goes_on = self.place(n + 1).1 == i && n + 1 < self.rows();
-        let to = l.glyphs.iter().map(|g| (g.at as usize, g.x)).chain((!goes_on).then_some((r.len(), l.width))).min_by(|a, b| (a.1 - x * self.k).abs().total_cmp(&(b.1 - x * self.k).abs())).map_or(0, |g| g.0);
+        // Everything is as far from a place that's out of all reach.
+        let x = (x * self.k).clamp(0.0, l.width);
+        let to = l.glyphs.iter().map(|g| (g.at as usize, g.x)).chain((!goes_on).then_some((r.len(), l.width))).min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(0, |g| g.0);
         r.start + to
     }
 
@@ -351,6 +353,9 @@ mod tests {
         assert_eq!(a.edit.sel.1, a.text().len());
         a.press(&mut p, &Key::Home, m);
         assert_eq!(a.edit.sel.1, 12);
+        a.press(&mut p, &Key::End, m);
+        assert_eq!(a.edit.sel.1, a.text().len());
+        a.press(&mut p, &Key::Home, m);
         a.press(&mut p, &Key::Home, Mods { ctrl: true, shift: true, ..m });
         assert_eq!(a.edit.range(), 0..12);
     }
@@ -364,6 +369,9 @@ mod tests {
         assert_eq!(n, a.rows() - 2);
         a.press(&mut p, &Key::End, Mods::default());
         assert_eq!(a.row_of(&mut p, a.edit.sel.1).0, n);
+        let end = a.edit.sel.1;
+        a.press(&mut p, &Key::Home, Mods::default());
+        assert!(a.edit.sel.1 + 3 < end && a.row_of(&mut p, a.edit.sel.1).0 == n);
         a.paint(&mut p, [0.0, 0.0, 150.0, 66.0], &Ink { text: [0; 4], hint: [0; 4], select: [0; 4] }, "");
         assert!(a.scroll.at > 0.0 && a.at(&mut p, 0.0, -500.0) == 0 && a.at(&mut p, 900.0, 900.0) == t.len());
     }
