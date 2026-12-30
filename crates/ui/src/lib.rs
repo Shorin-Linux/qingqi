@@ -3,6 +3,8 @@
 
 pub use qingqi_core::*;
 
+qingqi_core::tests_in_chinese!();
+
 pub mod edit;
 pub mod el;
 pub mod design;

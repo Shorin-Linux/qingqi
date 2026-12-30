@@ -566,7 +566,7 @@ impl Window {
         if let Some(r) = &self.coming && let Ok(g) = r.try_recv() {
             self.coming = None;
             // The compositor may have changed over to another card meanwhile.
-            match g { _ if std::mem::take(&mut self.moved) => self.forget_card(), Ok(g) => self.gpu = Some(g), Err(e) => { eprintln!("{}: 不用显卡：{e}", qingqi_core::name()); self.no_gpu = true; self.forget_card(); } }
+            match g { _ if std::mem::take(&mut self.moved) => self.forget_card(), Ok(g) => self.gpu = Some(g), Err(e) => { eprintln!("{}: {}", qingqi_core::name(), qingqi_core::trf!("not using the GPU: {e}", "不用显卡：{e}")); self.no_gpu = true; self.forget_card(); } }
         }
         if let Some(v) = &self.view { v.set_destination(self.size.0, self.size.1); }
         if self.gpu.is_some() {
@@ -576,7 +576,7 @@ impl Window {
             let r = if g.size != size { g.resize(size) } else { Ok(()) }.and_then(|()| g.draw(p)).and_then(|ok| if ok { Ok(true) } else { g.resize(size)?; g.draw(p) });
             match r {
                 Ok(true) => { self.buffers.clear(); return; }
-                r => { eprintln!("{}: 显卡出错，改用 CPU：{r:?}", qingqi_core::name()); self.gpu = None; self.no_gpu = true; self.forget_card(); }
+                r => { eprintln!("{}: {}", qingqi_core::name(), qingqi_core::trf!("the GPU failed, using the CPU: {r:?}", "显卡出错，改用 CPU：{r:?}")); self.gpu = None; self.no_gpu = true; self.forget_card(); }
             }
         } else if self.streak >= 4 && self.coming.is_none() && self.asked.is_none() && !self.no_gpu {
             self.ask_card();

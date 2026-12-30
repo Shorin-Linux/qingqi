@@ -35,6 +35,20 @@ fn main() {
 
 运行：`cargo run --release --example hello`
 
+## 语言
+
+系统语言为中文时，程序显示中文，其他语言显示英文。两种语言写在用到的地方，英文在前：
+
+```rust
+use qingqi::{count, lang::tr, trf};
+
+tr("New folder", "新建文件夹");
+trf!("“{name}” already exists", "“{name}”已存在");
+count!(n, "{n} file", "{n} files", "{n} 个文件");
+```
+
+测试中用 `lang::unpaired` 找出只有中文的文字。
+
 ## 外观设置
 
 圆角、菜单动画和菜单背景的不透明度写在 `~/.config/qingqi/design.conf`，对所有使用清气的程序生效。可以设置的项见 [data/design.conf](data/design.conf)。

@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 
+use qingqi_core::{lang::tr, trf};
+
 use super::Design;
 
 /// The folder of the file for everybody, and what it's called there and in a program's own folder.
@@ -46,12 +48,12 @@ pub fn read(s: &str, d: &mut Design) -> Vec<(usize, String)> {
         let l = l.split('#').next().unwrap_or_default().trim();
         if l.is_empty() { continue; }
         let short = |s: &str| s.escape_debug().take(40).collect::<String>();
-        let Some((k, v)) = l.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else { wrong.push((i + 1, format!("应为“名称 = 值”：{}", short(l)))); continue };
-        let Some((_, low, high, per, at)) = KEYS.iter().find(|x| x.0 == k) else { wrong.push((i + 1, format!("没有这一项：{}", short(k)))); continue };
+        let Some((k, v)) = l.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else { wrong.push((i + 1, trf!("should be “name = value”: {}", "应为“名称 = 值”：{}", short(l)))); continue };
+        let Some((_, low, high, per, at)) = KEYS.iter().find(|x| x.0 == k) else { wrong.push((i + 1, trf!("no such setting: {}", "没有这一项：{}", short(k)))); continue };
         let to = at(d);
         let n: Option<Vec<f32>> = v.split_whitespace().map(|n| n.parse().ok().filter(|n| (*low..=*high).contains(n)).map(|n: f32| n / per)).collect();
         if let Some(n) = n.filter(|n| n.len() == to.len()) { to.copy_from_slice(&n); continue; }
-        wrong.push((i + 1, format!("{k} 应为 {}{low} 到 {high} 之间的数字，已忽略", if to.len() > 1 { format!("{} 个 ", to.len()) } else { String::new() })));
+        wrong.push((i + 1, match to.len() { 1 => trf!("{k} should be a number from {low} to {high}, ignored", "{k} 应为 {low} 到 {high} 之间的数字，已忽略"), n => trf!("{k} should be {n} numbers from {low} to {high}, ignored", "{k} 应为 {n} 个 {low} 到 {high} 之间的数字，已忽略") }));
         to.copy_from_slice(at(&mut below));
     }
     wrong
@@ -62,13 +64,13 @@ type Said = (String, Option<String>);
 fn text(p: &Path) -> Said {
     // Something that isn't a file could keep the window waiting.
     let f = match std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(p) { Ok(f) => f, Err(e) => return (String::new(), (!matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)).then(|| e.to_string())) };
-    if !f.metadata().is_ok_and(|m| m.is_file()) { return (String::new(), Some("不是文件".into())); }
+    if !f.metadata().is_ok_and(|m| m.is_file()) { return (String::new(), Some(tr("not a file", "不是文件").into())); }
     let mut v = vec![];
     if let Err(e) = f.take(MOST + 1).read_to_end(&mut v) { return (String::new(), Some(e.to_string())); }
     let long = v.len() as u64 > MOST;
     // The last line may have been cut in two.
     if long { v.truncate(v[..MOST as usize].iter().rposition(|b| *b == b'\n').unwrap_or(0)); }
-    (String::from_utf8_lossy(&v).into_owned(), long.then(|| "超过 64 KiB，后面的内容已忽略".into()))
+    (String::from_utf8_lossy(&v).into_owned(), long.then(|| tr("larger than 64 KiB, the rest is ignored", "超过 64 KiB，后面的内容已忽略").into()))
 }
 
 /// The names by which this path is found, each with the folder it's in: its own, those of links it leads through, and the first one that isn't there. It leads elsewhere, or somewhere at all, once one of them changes.
@@ -185,7 +187,7 @@ mod tests {
         let mut d = odd();
         assert_eq!((read(&on.join("\n"), &mut d), d), (vec![], Design::default()));
         // The ranges it names are the real ones.
-        for (k, low, high, ..) in KEYS { let up = s.split_once(&format!("#{k} = ")).unwrap().0.rsplit("\n\n").next().unwrap(); assert!(up.contains(&format!("{low} 到 {high}")), "{k}"); }
+        for (k, low, high, ..) in KEYS { let up = s.split_once(&format!("#{k} = ")).unwrap().0.rsplit("\n\n").next().unwrap(); assert!(up.contains(&format!("{low} 到 {high}")) && up.contains(&format!("{low} to {high}")), "{k}"); }
     }
     #[test]
     fn each_key_stands_on_its_own() {
