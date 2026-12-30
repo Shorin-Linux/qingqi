@@ -147,6 +147,8 @@ impl<S> El<S> {
 
     /// How high it wants to be when it's this wide.
     pub fn high(&self, p: &mut Painter, k: f32, w: f32) -> f32 { self.measure(p, k, w).1 }
+    /// And how wide in as much room.
+    pub fn wide(&self, p: &mut Painter, k: f32, w: f32) -> f32 { self.measure(p, k, w).0 }
 
     /// How wide each child of a row is. Growing ones share what the others leave.
     fn across(&self, p: &mut Painter, k: f32, room: f32, share: bool) -> Vec<f32> {
