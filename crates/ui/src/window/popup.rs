@@ -417,7 +417,11 @@ impl Window {
             l.waiting = true;
             let mut m = moved(look, l.from, k);
             // What's blurred behind it can't fade with it, and would be left alone at the end.
-            if design::get().close_all && l.shown.ground >= 1.0 { (m.all, m.ink) = (m.ink, 1.0); }
+            if design::get().close_all && l.shown.ground >= 1.0 {
+                (m.all, m.ink) = (m.ink, 1.0);
+                // Its shadow would show through its ground meanwhile, and make it darker.
+                if first { let (w, h) = l.shown.points; thin(&mut l.shown.quads, [w - AROUND * 2.0, h - AROUND * 2.0].map(|v| v * k), 1.0); }
+            }
             show(g, q, effects, &mut l.sheet, &mut l.shown, p, Some(m), first).is_some()
         });
     }
