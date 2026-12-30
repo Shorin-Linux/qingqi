@@ -71,6 +71,19 @@ let path = path.lends();
 Act::Window(c) => w.control(c),
 ```
 
+## 启动其他程序
+
+用户在窗口里启动别的程序时，用 `w.focus()` 启动，它的窗口才能获得焦点（xdg-activation）：
+
+```rust
+let focus = w.focus(); // 处理这次点击或按键时取得
+std::thread::spawn(move || focus.open_with(&app, &files)); // 要等合成器答复，不能放在界面线程
+```
+
+启动命令用 `focus.spawn(&mut cmd, id)`，`id` 是桌面文件名去掉 `.desktop`，不知道时留空。合成器不支持或 0.1 秒内没有答复时，程序照常启动。
+
+自己的窗口由 `run` 处理，不用写代码。
+
 ## 外观设置
 
 圆角、菜单动画和菜单背景的不透明度写在 `~/.config/qingqi/design.conf`，对所有使用清气的程序生效。可以设置的项见 [data/design.conf](data/design.conf)。

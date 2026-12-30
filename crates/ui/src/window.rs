@@ -6,9 +6,10 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}, mpsc};
 use std::time::{Duration, Instant};
 
+use qingqi_core::apps::{Focus, own_token};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_data_device_manager::DndAction, *};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, event_created_child};
@@ -121,7 +122,7 @@ pub struct Window {
     own: Option<(wl_data_source::WlDataSource, Arc<Formats>)>, dragging: Option<wl_data_source::WlDataSource>,
     ime: Option<[f32; 4]>, drop_move: bool,
     /// What other programs may call this window, and what keeps that true.
-    name: Option<String>, exported: Option<ZxdgExportedV2>,
+    name: Option<String>, exported: Option<ZxdgExportedV2>, activation: Option<XdgActivationV1>,
     /// The picture beside the pointer during a drag, and what it was drawn from.
     ghost: Option<(wl_surface::WlSurface, Option<WpViewport>, Vec<Quad>)>,
 }
@@ -132,6 +133,8 @@ const REST: Duration = Duration::from_secs(2);
 /// Without the driver there's little to give back, and dropping it only to make it again costs more.
 const LONG_REST: Duration = Duration::from_secs(10);
 const HIDDEN: Duration = Duration::from_millis(500);
+/// So long the compositor may think about a token before a program starts without one.
+const ANSWER: Duration = Duration::from_millis(100);
 
 macro_rules! quiet { ($($t:ty),* $(,)?) => { $(impl Dispatch<$t, ()> for Window { fn event(_: &mut Self, _: &$t, _: <$t as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} })* } }
 quiet!(ZwpLinuxDmabufV1, ExtBackgroundEffectSurfaceV1, wl_compositor::WlCompositor, wl_surface::WlSurface, wl_region::WlRegion, XdgPositioner, wl_shm::WlShm, wl_shm_pool::WlShmPool, WpViewporter, WpViewport, WpFractionalScaleManagerV1, wl_data_device_manager::WlDataDeviceManager, WpCursorShapeManagerV1, WpCursorShapeDeviceV1, ZwpTextInputManagerV3, ZxdgDecorationManagerV1, ZxdgImporterV2, ZxdgImportedV2, ZxdgExporterV2, XdgActivationV1);
@@ -158,7 +161,16 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
     }
 }
 impl Dispatch<ZxdgExportedV2, ()> for Window { fn event(s: &mut Self, _: &ZxdgExportedV2, e: zxdg_exported_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let zxdg_exported_v2::Event::Handle { handle } = e { s.name = Some(handle); } } }
-impl Dispatch<XdgActivationTokenV1, ()> for Window { fn event(s: &mut Self, t: &XdgActivationTokenV1, e: xdg_activation_token_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let xdg_activation_token_v1::Event::Done { token } = e { s.activate(Some(&token)); t.destroy(); } } }
+/// Who wants the token: a program about to be started, or this window.
+type Asked = Option<mpsc::Sender<String>>;
+impl Dispatch<XdgActivationTokenV1, Asked> for Window {
+    fn event(s: &mut Self, t: &XdgActivationTokenV1, e: xdg_activation_token_v1::Event, to: &Asked, _: &Connection, _: &QueueHandle<Self>) {
+        let xdg_activation_token_v1::Event::Done { token } = e else { return };
+        // Whoever asked may have gone on without it.
+        match to { Some(to) => { to.send(token).ok(); } None => s.activate(Some(&token)) }
+        t.destroy();
+    }
+}
 impl Dispatch<wl_callback::WlCallback, ()> for Window { fn event(s: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if s.is_hidden() { s.events.push(Event::Wake); } s.waiting = false; } }
 impl Dispatch<wl_buffer::WlBuffer, ()> for Window { fn event(s: &mut Self, b: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if s.frame.released(b) {} else if let Some(x) = s.buffers.iter_mut().find(|x| x.wl == *b) { x.busy = false; } else if let Some(x) = s.popup_buffers().find(|x| x.wl == *b) { x.busy = false; } } }
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Window { fn event(s: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let wp_fractional_scale_v1::Event::PreferredScale { scale } = e { s.scale = scale; s.dirty = true; } } }
@@ -465,14 +477,33 @@ impl Window {
     }
     /// Asks for the window to be brought to the front, with the token of whoever wants it there. Without one the compositor is asked for its own, and may only draw attention to the window.
     pub fn activate(&mut self, token: Option<&str>) {
-        let Ok(a) = self.globals.bind::<XdgActivationV1, _, _>(&self.q, 1..=1, ()) else { return };
+        let Some(a) = &self.activation else { return };
         if let Some(t) = token { a.activate(t.into(), &self.surface); } else {
-            let t = a.get_activation_token(&self.q, ());
+            let t = a.get_activation_token(&self.q, None);
             if let Some((_, seat, s)) = self.seats.get(self.active).filter(|s| s.2.pressed != 0) { t.set_serial(s.pressed, seat); }
             t.set_surface(&self.surface);
             t.commit();
         }
-        a.destroy();
+    }
+    /// Lets what the user's last press or key starts come to the front. Take it while that's handled, and use it from another thread: the answer comes through this one.
+    pub fn focus(&self) -> Focus {
+        let Some(a) = self.activation.clone() else { return Focus::default() };
+        let by = self.seats.get(self.active).filter(|s| s.2.pressed != 0).map(|s| (s.1.clone(), s.2.pressed));
+        let (conn, q, surface, silent) = (self.conn.clone(), self.q.clone(), self.surface.clone(), AtomicBool::new(false));
+        Focus::new(move |id| {
+            // One wait is enough for all that's started together.
+            if silent.load(Relaxed) { return None; }
+            let (to, answer) = mpsc::channel();
+            let t = a.get_activation_token(&q, Some(to));
+            if !id.is_empty() { t.set_app_id(id.into()); }
+            if let Some((seat, serial)) = &by { t.set_serial(*serial, seat); }
+            t.set_surface(&surface);
+            t.commit();
+            conn.flush().ok()?;
+            let r = answer.recv_timeout(ANSWER);
+            if r.is_err() { silent.store(true, Relaxed); }
+            r.ok()
+        })
     }
     /// What the window is called. The compositor only hears of another one.
     pub fn set_title(&mut self, t: &str) {
@@ -767,6 +798,7 @@ impl Drop for Buffer { fn drop(&mut self) { self.wl.destroy(); } }
 /// that program exported it. If `size` is also the smallest, only `Window::resize` changes it.
 pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, i32), min: (i32, i32), family: &str, make: impl FnOnce(&mut Window) -> A) -> Result<(), String> {
     let e = |x: &dyn std::fmt::Display| x.to_string();
+    let token = own_token();
     let fonts = std::thread::spawn(crate::font::prepare);
     crate::design::load();
     let conn = Connection::connect_to_env().map_err(|x| e(&x))?;
@@ -791,6 +823,9 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     // Before the first commit, so the compositor places it as a dialog. Letting go of it would undo that.
     let _parent = parent.and_then(|h| { let i = globals.bind::<ZxdgImporterV2, _, _>(&q, 1..=1, ()).ok()?.import_toplevel(h.into(), &q, ()); i.set_parent_of(&surface); Some(i) });
     surface.commit();
+    // Whoever started this has said the window may come to the front.
+    let activation = globals.bind::<XdgActivationV1, _, _>(&q, 1..=1, ()).ok();
+    if let (Some(a), Some(t)) = (&activation, token) { a.activate(t, &surface); }
     let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     if fd < 0 { return Err(std::io::Error::last_os_error().to_string()); }
     let waker = Waker(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
@@ -798,7 +833,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let mut w = Window {
         conn: conn.clone(), q: q.clone(), globals, comp, shm, surface, view, top, shell: base, xdg: xs, frame: frame::Frame::new(asked.is_none(), false, title, min), popups: vec![], parts: vec![], refused: 0, leaving: vec![], light: false, effects: None, blurs: false, seats: vec![], active: 0, size, fixed: (size == min).then_some(size), past: vec![size], held: false, early: true, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
         gpu: None, coming: None, no_gpu: qingqi_core::without_gpu(), asked: None, cards: (None, None), moved: false, streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], keys: Keys::default(), waker, timer: None, sent, inbox, next: 0,
-        click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, name: None, exported: None, ghost: None,
+        click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, name: None, exported: None, activation, ghost: None,
     };
     for g in w.globals.contents().clone_list() { if g.interface == "wl_seat" { let r = w.globals.registry().clone(); w.add_seat(&r, g.name, g.version, &q); } }
     conn.flush().ok();
