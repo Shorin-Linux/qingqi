@@ -14,6 +14,7 @@ use wayland_client::protocol::{wl_data_device_manager::DndAction, *};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, event_created_child};
 use wayland_protocols::ext::background_effect::v1::client::{ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1, ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1};
 use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1::{self, WpCursorShapeDeviceV1}, wp_cursor_shape_manager_v1::WpCursorShapeManagerV1};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1}, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, wp_fractional_scale_v1};
 use wayland_protocols::wp::text_input::zv3::client::{zwp_text_input_manager_v3::ZwpTextInputManagerV3, zwp_text_input_v3::{self, ZwpTextInputV3}};
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
@@ -109,7 +110,7 @@ pub struct Window {
     seats: Vec<(u32, wl_seat::WlSeat, Seat)>, active: usize,
     size: (i32, i32), /** The size it has for itself, if only the program changes that. */ fixed: Option<(i32, i32)>, /** All it has had so far. */ past: Vec<(i32, i32)>, /** The compositor has given it another one. */ held: bool, /** Nothing has been shown yet. */ early: bool, scale: u32, configured: bool, /** The compositor waits for a commit. */ acked: bool, dirty: bool, brief: bool, waiting: bool, closed: bool,
     buffers: Vec<Buffer>,
-    gpu: Option<Gpu>, coming: Option<mpsc::Receiver<Result<Gpu, String>>>, no_gpu: bool, /** Recent frames, to tell movement from a single change. */ streak: u32, last: Instant, idle: bool, /** What's on screen: its parts, the atlas they refer to and the size. */ shown: (Vec<Quad>, u32, (u32, u32)), /** The driver was in use, or this is the start, so there's much to give back. */ heavy: bool, began: Option<Instant>,
+    gpu: Option<Gpu>, coming: Option<mpsc::Receiver<Result<Gpu, String>>>, no_gpu: bool, /** Tells which card the compositor draws with, for as long as ours might be used. */ asked: Option<ZwpLinuxDmabufFeedbackV1>, /** The answer so far, and the one that counts. */ cards: (Option<u64>, Option<u64>), /** It draws with another one now. */ moved: bool, /** Recent frames, to tell movement from a single change. */ streak: u32, last: Instant, idle: bool, /** What's on screen: its parts, the atlas they refer to and the size. */ shown: (Vec<Quad>, u32, (u32, u32)), /** The driver was in use, or this is the start, so there's much to give back. */ heavy: bool, began: Option<Instant>,
     events: Vec<Event>, keys: Keys, waker: Waker, timer: Option<Instant>, sent: mpsc::Sender<Event>, inbox: mpsc::Receiver<Event>, next: u64,
     click: (Instant, (f32, f32), Button, u32), cursor: Cursor,
     /// What we put on the clipboard, and what we're dragging.
@@ -129,7 +130,7 @@ const LONG_REST: Duration = Duration::from_secs(10);
 const HIDDEN: Duration = Duration::from_millis(500);
 
 macro_rules! quiet { ($($t:ty),* $(,)?) => { $(impl Dispatch<$t, ()> for Window { fn event(_: &mut Self, _: &$t, _: <$t as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} })* } }
-quiet!(ExtBackgroundEffectSurfaceV1, wl_compositor::WlCompositor, wl_surface::WlSurface, wl_region::WlRegion, XdgPositioner, wl_shm::WlShm, wl_shm_pool::WlShmPool, WpViewporter, WpViewport, WpFractionalScaleManagerV1, wl_data_device_manager::WlDataDeviceManager, WpCursorShapeManagerV1, WpCursorShapeDeviceV1, ZwpTextInputManagerV3, ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ZxdgImporterV2, ZxdgImportedV2, ZxdgExporterV2, XdgActivationV1);
+quiet!(ZwpLinuxDmabufV1, ExtBackgroundEffectSurfaceV1, wl_compositor::WlCompositor, wl_surface::WlSurface, wl_region::WlRegion, XdgPositioner, wl_shm::WlShm, wl_shm_pool::WlShmPool, WpViewporter, WpViewport, WpFractionalScaleManagerV1, wl_data_device_manager::WlDataDeviceManager, WpCursorShapeManagerV1, WpCursorShapeDeviceV1, ZwpTextInputManagerV3, ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ZxdgImporterV2, ZxdgImportedV2, ZxdgExporterV2, XdgActivationV1);
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Window {
     fn event(s: &mut Self, r: &wl_registry::WlRegistry, e: wl_registry::Event, _: &GlobalListContents, _: &Connection, q: &QueueHandle<Self>) {
@@ -160,6 +161,23 @@ impl Dispatch<XdgActivationTokenV1, ()> for Window { fn event(s: &mut Self, t: &
 impl Dispatch<wl_callback::WlCallback, ()> for Window { fn event(s: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if s.is_hidden() { s.events.push(Event::Wake); } s.waiting = false; } }
 impl Dispatch<wl_buffer::WlBuffer, ()> for Window { fn event(s: &mut Self, b: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let Some(x) = s.buffers.iter_mut().find(|x| x.wl == *b) { x.busy = false; } else if let Some(x) = s.popup_buffers().find(|x| x.wl == *b) { x.busy = false; } } }
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Window { fn event(s: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let wp_fractional_scale_v1::Event::PreferredScale { scale } = e { s.scale = scale; s.dirty = true; } } }
+
+impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for Window {
+    fn event(s: &mut Self, f: &ZwpLinuxDmabufFeedbackV1, e: zwp_linux_dmabuf_feedback_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use zwp_linux_dmabuf_feedback_v1::Event as E;
+        if s.asked.as_ref() != Some(f) { return; }
+        match e {
+            // One that can't be read is nobody's number, so there's no driver for it.
+            E::MainDevice { device } => s.cards.0 = Some(device.try_into().map_or(0, u64::from_ne_bytes)),
+            E::Done => {
+                let old = std::mem::replace(&mut s.cards.1, s.cards.0);
+                if s.gpu.is_none() && s.coming.is_none() { s.load_gpu(); }
+                else if old != s.cards.1 { (s.moved, s.dirty) = (true, true); }
+            }
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<wl_seat::WlSeat, u32> for Window {
     fn event(s: &mut Self, w: &wl_seat::WlSeat, e: wl_seat::Event, name: &u32, _: &Connection, q: &QueueHandle<Self>) {
@@ -533,6 +551,8 @@ impl Window {
         let now = Instant::now();
         self.dirty = false;
         let size = self.compose(app, p);
+        // What it can't read has to go from the screen at once.
+        if self.moved && self.gpu.take().is_some() { (self.moved, self.streak, self.shown) = (false, 0, Default::default()); self.forget_card(); }
         // Much of what might have changed something didn't. An animation still needs its next frame.
         if !self.dirty && self.coming.is_none() && self.shown.1 == p.epoch && self.shown.2 == size && self.shown.0 == p.quads { if std::mem::take(&mut self.acked) { self.surface.commit(); } return; }
         self.acked = false;
@@ -545,7 +565,8 @@ impl Window {
         for b in &mut self.buffers { b.old = owed(b.old, new, b.size, size); }
         if let Some(r) = &self.coming && let Ok(g) = r.try_recv() {
             self.coming = None;
-            match g { Ok(g) => self.gpu = Some(g), Err(e) => { eprintln!("{}: 不用显卡：{e}", qingqi_core::name()); self.no_gpu = true; } }
+            // The compositor may have changed over to another card meanwhile.
+            match g { _ if std::mem::take(&mut self.moved) => self.forget_card(), Ok(g) => self.gpu = Some(g), Err(e) => { eprintln!("{}: 不用显卡：{e}", qingqi_core::name()); self.no_gpu = true; self.forget_card(); } }
         }
         if let Some(v) = &self.view { v.set_destination(self.size.0, self.size.1); }
         if self.gpu.is_some() {
@@ -555,15 +576,30 @@ impl Window {
             let r = if g.size != size { g.resize(size) } else { Ok(()) }.and_then(|()| g.draw(p)).and_then(|ok| if ok { Ok(true) } else { g.resize(size)?; g.draw(p) });
             match r {
                 Ok(true) => { self.buffers.clear(); return; }
-                r => { eprintln!("{}: 显卡出错，改用 CPU：{r:?}", qingqi_core::name()); self.gpu = None; self.no_gpu = true; }
+                r => { eprintln!("{}: 显卡出错，改用 CPU：{r:?}", qingqi_core::name()); self.gpu = None; self.no_gpu = true; self.forget_card(); }
             }
-        } else if self.streak >= 4 && self.coming.is_none() && !self.no_gpu {
-            let (d, s, w, (tx, rx)) = (self.conn.backend().display_ptr() as usize, self.surface.id().as_ptr() as usize, self.waker.clone(), mpsc::channel());
-            // SAFETY: the connection and surface live until the program ends, and `run` waits for this thread.
-            std::thread::spawn(move || { tx.send(unsafe { Gpu::new(d as _, s as _) }).ok(); w.wake(); });
-            self.coming = Some(rx);
+        } else if self.streak >= 4 && self.coming.is_none() && self.asked.is_none() && !self.no_gpu {
+            self.ask_card();
         }
         self.draw_cpu(p, size, new);
+    }
+
+    /// Asks which card the compositor draws with. It can't read what every other one has drawn, and shows black then.
+    fn ask_card(&mut self) {
+        // One that takes no buffers from any card has no name for this either.
+        let Ok(m) = self.globals.bind::<ZwpLinuxDmabufV1, _, _>(&self.q, 1..=4, ()) else { self.no_gpu = true; return };
+        self.cards = (None, None);
+        // For this very window: that's the answer which follows it to another screen.
+        if m.version() >= 4 { self.asked = Some(m.get_surface_feedback(&self.surface, &self.q, ())); } else { self.load_gpu(); }
+        m.destroy();
+    }
+    fn forget_card(&mut self) { if let Some(f) = self.asked.take() { f.destroy(); } }
+    fn load_gpu(&mut self) {
+        let (d, s, card, w, (tx, rx)) = (self.conn.backend().display_ptr() as usize, self.surface.id().as_ptr() as usize, self.cards.1, self.waker.clone(), mpsc::channel());
+        self.moved = false;
+        // SAFETY: the connection and surface live until the program ends, and `run` waits for this thread.
+        std::thread::spawn(move || { tx.send(unsafe { Gpu::new(d as _, s as _, card) }).ok(); w.wake(); });
+        self.coming = Some(rx);
     }
 
     fn draw_cpu(&mut self, p: &Painter, size: (u32, u32), new: [i32; 4]) {
@@ -587,6 +623,7 @@ impl Window {
     /// Lets the driver go, leaving the same picture on screen.
     fn rest(&mut self, app: &mut impl Program, p: &mut Painter) {
         (self.idle, self.heavy) = (true, false);
+        self.forget_card();
         if self.gpu.take().is_some() { self.streak = 0; let s = self.pixels(); self.draw_cpu(p, s, [0, 0, s.0 as i32, s.1 as i32]); }
         // Each is a whole window of pixels, and only the one on screen is needed.
         self.buffers.retain(|b| b.busy);
@@ -694,7 +731,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let (sent, inbox) = mpsc::channel();
     let mut w = Window {
         conn: conn.clone(), q: q.clone(), globals, surface, view, top, shell: base, xdg: xs, popups: vec![], parts: vec![], refused: 0, leaving: vec![], light: false, effects: None, blurs: false, seats: vec![], active: 0, size, fixed: (size == min).then_some(size), past: vec![size], held: false, early: true, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
-        gpu: None, coming: None, no_gpu: qingqi_core::without_gpu(), streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], keys: Keys::default(), waker, timer: None, sent, inbox, next: 0,
+        gpu: None, coming: None, no_gpu: qingqi_core::without_gpu(), asked: None, cards: (None, None), moved: false, streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], keys: Keys::default(), waker, timer: None, sent, inbox, next: 0,
         click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, name: None, exported: None, ghost: None,
     };
     for g in w.globals.contents().clone_list() { if g.interface == "wl_seat" { let r = w.globals.registry().clone(); w.add_seat(&r, g.name, g.version, &q); } }

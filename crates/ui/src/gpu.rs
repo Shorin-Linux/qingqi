@@ -1,7 +1,8 @@
 //! Drawing with Vulkan. The driver is opened directly: the usual loader would bring in every other
 //! card's driver and wake a sleeping one.
 
-use std::ffi::{CStr, CString, c_void};
+use std::ffi::{CStr, c_void};
+use std::path::{Path, PathBuf};
 
 use ash::khr::{surface, swapchain, wayland_surface};
 use ash::vk;
@@ -55,21 +56,40 @@ pub struct Gpu {
 // SAFETY: made on one thread, then used on another, never on both at once.
 unsafe impl Send for Gpu {}
 
-/// The driver library of the card that isn't a separate NVIDIA one, if there's a choice.
-fn driver() -> Option<CString> {
-    let mut found: Vec<&str> = std::fs::read_dir("/sys/class/drm").ok()?.flatten().filter(|d| d.file_name().to_string_lossy().starts_with("renderD"))
-        .filter_map(|d| match std::fs::read_to_string(d.path().join("device/vendor")).ok()?.trim() { "0x1002" => Some("radeon"), "0x8086" => Some("intel"), "0x10de" => Some("nvidia"), _ => None }).collect();
-    found.sort_by_key(|n| *n == "nvidia");
-    CString::new(match *found.first()? { "nvidia" => "libGLX_nvidia.so.0".into(), n => format!("libvulkan_{n}.so") }).ok()
+/// A card by the number of one of its device files, and the library of its driver. Without a number from the compositor there has to be only one card:
+/// what another card has drawn may be black there, while drawing with the CPU is right everywhere.
+fn driver(sys: &Path, card: Option<u64>) -> R<(u64, &'static CStr)> {
+    let read = |p: PathBuf| std::fs::read_to_string(p).ok();
+    let card = match card {
+        Some(c) => c,
+        None => {
+            let all: Vec<_> = std::fs::read_dir(sys.join("class/drm")).map_err(|e| e.to_string())?.flatten().filter(|d| d.file_name().to_string_lossy().starts_with("renderD")).collect();
+            let [one] = &all[..] else { return Err(format!("{} cards, and the compositor doesn't say which is its own", all.len())); };
+            read(one.path().join("dev")).and_then(|s| { let (a, b) = s.trim().split_once(':')?; Some(libc::makedev(a.parse().ok()?, b.parse().ok()?)) }).ok_or("a card without a number")?
+        }
+    };
+    let at = format!("{}:{}", libc::major(card), libc::minor(card));
+    match read(sys.join("dev/char").join(&at).join("device/vendor")).as_deref().map(str::trim) {
+        Some("0x1002") => Ok((card, c"libvulkan_radeon.so")),
+        Some("0x8086") => Ok((card, c"libvulkan_intel.so")),
+        Some("0x10de") => Ok((card, c"libGLX_nvidia.so.0")),
+        v => Err(format!("no driver for {at} ({})", v.unwrap_or("unknown"))),
+    }
+}
+
+/// Whether a driver's card has this number, be it that of the file for drawing only or of the one for screens too.
+fn is_card(d: &vk::PhysicalDeviceDrmPropertiesEXT, card: u64) -> bool {
+    let n = (libc::major(card) as i64, libc::minor(card) as i64);
+    d.has_render == vk::TRUE && (d.render_major, d.render_minor) == n || d.has_primary == vk::TRUE && (d.primary_major, d.primary_minor) == n
 }
 
 impl Gpu {
-    /// `display` and `surface` are libwayland's own pointers, and must outlive this.
+    /// `display` and `surface` are libwayland's own pointers, and must outlive this. `card` is the one the compositor draws with, if it says so: the only one whose pictures it surely can read.
     /// # Safety
     /// Both have to be live, and nothing else may attach buffers to the surface while this presents.
-    pub unsafe fn new(display: *mut c_void, wl_surface: *mut c_void) -> R<Self> {
+    pub unsafe fn new(display: *mut c_void, wl_surface: *mut c_void, card: Option<u64>) -> R<Self> {
         unsafe {
-            let lib = driver().ok_or("no driver")?;
+            let (number, lib) = driver(Path::new("/sys"), card)?;
             let h = libc::dlopen(lib.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
             if h.is_null() { return Err(format!("{lib:?} didn't open")); }
             let sym = |n: &CStr| libc::dlsym(h, n.as_ptr());
@@ -82,7 +102,12 @@ impl Gpu {
             let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
             let names = [surface::NAME.as_ptr(), wayland_surface::NAME.as_ptr()];
             let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&names), None).map_err(e("instance"))?;
-            let card = *instance.enumerate_physical_devices().map_err(e("cards"))?.first().ok_or("no card")?;
+            // There may be two that share a driver.
+            let card = instance.enumerate_physical_devices().map_err(e("cards"))?.into_iter().find(|c| {
+                let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+                instance.get_physical_device_properties2(*c, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut drm));
+                is_card(&drm, number)
+            }).ok_or("the driver doesn't know the compositor's card")?;
             let family = instance.get_physical_device_queue_family_properties(card).iter().position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS)).ok_or("no queue")? as u32;
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0])];
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
@@ -343,5 +368,48 @@ impl Drop for Gpu {
             // Its threads are gone by now, so the driver itself can go too.
             libc::dlclose(self.lib);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A /sys with these cards: the number of the file for screens, of the one for drawing, and who made it.
+    fn sys(cards: &[(u32, u32, &str)]) -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("class/drm/card0-HDMI-A-1")).unwrap();
+        for (screens, draws, vendor) in cards {
+            for (n, name) in [(screens, format!("card{screens}")), (draws, format!("renderD{draws}"))] {
+                let (c, d) = (t.path().join("class/drm").join(name), t.path().join(format!("dev/char/226:{n}/device")));
+                std::fs::create_dir_all(&c).unwrap();
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(c.join("dev"), format!("226:{n}\n")).unwrap();
+                std::fs::write(d.join("vendor"), format!("{vendor}\n")).unwrap();
+            }
+        }
+        t
+    }
+
+    #[test]
+    fn the_compositors_card_is_the_one() {
+        let two = sys(&[(1, 128, "0x1002"), (0, 129, "0x10de")]);
+        let of = |t: &tempfile::TempDir, n: Option<u32>| driver(t.path(), n.map(|n| libc::makedev(226, n))).map(|(c, l)| (libc::minor(c), l.to_str().unwrap())).ok();
+        assert_eq!([128, 1, 129, 0].map(|n| of(&two, Some(n))), [Some((128, "libvulkan_radeon.so")), Some((1, "libvulkan_radeon.so")), Some((129, "libGLX_nvidia.so.0")), Some((0, "libGLX_nvidia.so.0"))]);
+        // One that isn't there, and nothing said: no guessing.
+        assert_eq!([Some(130), None].map(|n| of(&two, n)), [None, None]);
+        assert_eq!(of(&sys(&[(0, 128, "0x8086")]), None), Some((128, "libvulkan_intel.so")));
+        // A virtual machine's, no card at all, and no /sys.
+        let odd = sys(&[(0, 128, "0x1af4")]);
+        assert_eq!([of(&odd, None), of(&odd, Some(128)), of(&sys(&[]), None)], [None, None, None]);
+        assert!(driver(Path::new("/nonexistent"), None).is_err() && driver(Path::new("/nonexistent"), Some(libc::makedev(226, 128))).is_err());
+    }
+
+    #[test]
+    fn either_file_of_a_card_names_it() {
+        let d = vk::PhysicalDeviceDrmPropertiesEXT { has_primary: vk::TRUE, has_render: vk::TRUE, primary_major: 226, primary_minor: 1, render_major: 226, render_minor: 128, ..Default::default() };
+        assert_eq!([1, 128, 0, 129].map(|n| is_card(&d, libc::makedev(226, n))), [true, true, false, false]);
+        // A driver that doesn't say leaves zeros.
+        assert!(!is_card(&vk::PhysicalDeviceDrmPropertiesEXT::default(), 0));
     }
 }
