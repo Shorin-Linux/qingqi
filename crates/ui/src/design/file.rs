@@ -1,19 +1,19 @@
 //! What the user sets by hand: one file for all programs that draw with this, and one for each program, which goes before it.
+//! The system may have the same two, for everybody. Those of the user go before them.
 //!
 //! They're read before the window opens and again when they change. Nothing runs in between: the window waits for that along
 //! with everything else.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{ErrorKind, Read, Write};
+use std::io::ErrorKind;
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 
-use qingqi_core::{lang::tr, trf};
+use qingqi_core::{config::{self, Said}, trf};
 
 use super::Design;
 
@@ -59,19 +59,7 @@ pub fn read(s: &str, d: &mut Design) -> Vec<(usize, String)> {
     wrong
 }
 
-/// What's in a file, and what's wrong with it as a whole. Nothing is if there's none.
-type Said = (String, Option<String>);
-fn text(p: &Path) -> Said {
-    // Something that isn't a file could keep the window waiting.
-    let f = match std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(p) { Ok(f) => f, Err(e) => return (String::new(), (!matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)).then(|| e.to_string())) };
-    if !f.metadata().is_ok_and(|m| m.is_file()) { return (String::new(), Some(tr("not a file", "不是文件").into())); }
-    let mut v = vec![];
-    if let Err(e) = f.take(MOST + 1).read_to_end(&mut v) { return (String::new(), Some(e.to_string())); }
-    let long = v.len() as u64 > MOST;
-    // The last line may have been cut in two.
-    if long { v.truncate(v[..MOST as usize].iter().rposition(|b| *b == b'\n').unwrap_or(0)); }
-    (String::from_utf8_lossy(&v).into_owned(), long.then(|| tr("larger than 64 KiB, the rest is ignored", "超过 64 KiB，后面的内容已忽略").into()))
-}
+fn text(p: &Path) -> Said { config::text(p, MOST) }
 
 /// The names by which this path is found, each with the folder it's in: its own, those of links it leads through, and the first one that isn't there. It leads elsewhere, or somewhere at all, once one of them changes.
 fn ways(p: &Path) -> Vec<(PathBuf, OsString)> {
@@ -99,13 +87,13 @@ fn ways(p: &Path) -> Vec<(PathBuf, OsString)> {
 }
 
 /// The files, what they said last, and what they're laid over.
-pub(super) struct Files { paths: [PathBuf; 2], said: [Said; 2] }
+pub(super) struct Files { paths: Vec<PathBuf>, said: Vec<Said> }
 impl Files {
-    pub fn new() -> Self { Self::of([SHARED, qingqi_core::name()].map(|n| qingqi_core::config_dir().join(n).join(FILE))) }
-    fn of(paths: [PathBuf; 2]) -> Self { Files { paths, said: Default::default() } }
+    pub fn new() -> Self { Self::of(config::all_dirs().iter().flat_map(|d| [SHARED, qingqi_core::name()].map(|n| d.join(n).join(FILE))).collect()) }
+    fn of(paths: Vec<PathBuf>) -> Self { Files { said: vec![Default::default(); paths.len()], paths } }
     /// Reads them again. Says whether anything is new, and what's wrong with that. If something `came` meanwhile, it may have been half of it, and doesn't count.
     pub fn look(&mut self, came: impl Fn() -> bool) -> Option<Vec<String>> {
-        let now = [text(&self.paths[0]), text(&self.paths[1])];
+        let now: Vec<Said> = self.paths.iter().map(|p| text(p)).collect();
         if came() || now == self.said { return None; }
         let old = std::mem::replace(&mut self.said, now);
         let mut d = Design::default();
@@ -163,16 +151,12 @@ impl Watch {
     }
 }
 
-pub(super) fn tell(v: &[String]) {
-    // Nobody has to listen.
-    let mut err = std::io::stderr().lock();
-    for l in v { writeln!(err, "{}: {l}", qingqi_core::name()).ok(); }
-}
-impl Files { pub fn paths(&self) -> Vec<PathBuf> { self.paths.to_vec() } }
+impl Files { pub fn paths(&self) -> Vec<PathBuf> { self.paths.clone() } }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     /// Nothing that can be set is as it is by default.
     fn odd() -> Design { Design { smoothing: 0.9, open: 0.9, open_from: 0.6, open_ease: [0.9, 0.1, 0.9, 0.1], ink: 0.9, ink_from: 0.9, close: 0.9, close_to: 0.6, ground: 0.6, ..Default::default() } }
     fn of(s: &str) -> (Design, Vec<usize>) { let mut d = Design::default(); let w = read(s, &mut d); (d, w.into_iter().map(|w| w.0).collect()) }
@@ -212,7 +196,7 @@ mod tests {
     fn a_program_goes_before_the_others() {
         let dir = tempfile::tempdir().unwrap();
         let (all, own) = (dir.path().join("qingqi/design.conf"), dir.path().join("x/design.conf"));
-        let mut f = Files::of([all.clone(), own.clone()]);
+        let mut f = Files::of(vec![all.clone(), own.clone()]);
         let base = Design { smoothing: 0.0, ..Default::default() };
         let look = |f: &mut Files| f.look(|| false);
         assert!(look(&mut f).is_none() && f.over(base) == base);
@@ -228,6 +212,19 @@ mod tests {
         std::fs::remove_file(&own).unwrap();
         std::fs::remove_file(&all).unwrap();
         assert_eq!((look(&mut f), f.over(base)), (Some(vec![]), base));
+    }
+    /// The system's two, then the user's two. A mistake leaves what the one before it says.
+    #[test]
+    fn the_system_goes_before_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let p: Vec<PathBuf> = ["1", "2", "3", "4"].iter().map(|n| dir.path().join(n)).collect();
+        let mut f = Files::of(p.clone());
+        for (p, s) in p.iter().zip(["menu-open-ms = 1\nmenu-text-ms = 1\nmenu-close-ms = 1\ncorner-smoothing = 0.1", "menu-open-ms = 2\nmenu-text-ms = 2\nmenu-close-ms = 2", "menu-open-ms = 3\nmenu-text-ms = 3", "menu-open-ms = 4\nmenu-text-ms = x"]) { std::fs::write(p, s).unwrap(); }
+        assert_eq!(f.look(|| false).unwrap().len(), 1);
+        assert_eq!(f.over(Design::default()), Design { open: 0.004, ink: 0.003, close: 0.002, smoothing: 0.1, ..Default::default() });
+        std::fs::remove_file(&p[3]).unwrap();
+        std::fs::remove_file(&p[2]).unwrap();
+        assert_eq!((f.look(|| false), f.over(Design::default()).open), (Some(vec![]), 0.002));
     }
     #[test]
     fn every_way_to_it_is_known() {

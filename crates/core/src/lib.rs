@@ -2,6 +2,7 @@
 
 pub mod apps;
 pub mod bus;
+pub mod config;
 pub mod icons;
 pub mod lang;
 pub mod memory;

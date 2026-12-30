@@ -53,6 +53,8 @@ count!(n, "{n} file", "{n} files", "{n} 个文件");
 
 圆角、菜单动画和菜单背景的不透明度写在 `~/.config/qingqi/design.conf`，对所有使用清气的程序生效。可以设置的项见 [data/design.conf](data/design.conf)。
 
+系统或桌面环境可以在 `/etc/xdg/qingqi/design.conf` 提供默认值（目录由 `XDG_CONFIG_DIRS` 决定），只写需要改的项。用户的设置优先。
+
 ## 许可证
 
 [MIT](LICENSE)

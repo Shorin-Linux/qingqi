@@ -1,6 +1,7 @@
 //! The numbers of the desktop's design language that this toolkit draws with, and whether the desktop wants motion at all.
 //!
 //! The user can change them for all programs in `~/.config/qingqi/design.conf`, and for one in `~/.config/<its name>/design.conf`.
+//! A system has the same for everybody in `XDG_CONFIG_DIRS`, which is `/etc/xdg` where nothing else is said.
 
 mod file;
 
@@ -48,7 +49,7 @@ pub fn set(d: Design) { BASE.set(d); DESIGN.set(FILES.with_borrow(|f| f.as_ref()
 pub(crate) fn load() -> bool { load_unless(|| false) }
 fn load_unless(came: impl Fn() -> bool) -> bool {
     let Some(wrong) = FILES.with_borrow_mut(|f| f.get_or_insert_with(file::Files::new).look(came)) else { return false };
-    file::tell(&wrong);
+    qingqi_core::config::tell(&wrong);
     let old = get();
     set(BASE.get());
     get() != old
