@@ -17,11 +17,13 @@ void main() {
         o = textureLod(pictures, (gl_FragCoord.xy - rect.xy) / rect.zw, 0.0) * color.a;
         return;
     }
-    if (kind >= 2) {
+    if (kind == 2 || kind == 3) {
         ivec2 at = ivec2(uv.xy + clamp((gl_FragCoord.xy - rect.xy) * uv.zw / rect.zw, vec2(0.0), uv.zw - 1.0));
         o = kind == 2 ? color * texelFetch(masks, at, 0).r : texelFetch(pictures, at, 0) * color.a;
         return;
     }
+    // Only how much is left of what's there.
+    if (kind == 5) { o = vec4(0.0, 0.0, 0.0, clamp(0.5 - edge(rect), 0.0, 1.0)); return; }
     float k, b = shape.x;
     if (kind == 0) {
         float d = edge(rect);

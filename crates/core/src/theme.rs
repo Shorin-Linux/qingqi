@@ -121,6 +121,36 @@ fn setting(all: &str, key: &str) -> Option<String> {
     all.lines().find_map(|l| l.split_once(' ')?.1.strip_prefix(key)?.strip_prefix(' ')).map(|v| v.trim().trim_matches('\'').to_owned())
 }
 
+/// What the desktop wants of title bars: which buttons, and what presses beside them do. Empty where it doesn't say.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Bars { pub layout: Option<String>, pub double: String, pub middle: String, pub right: String }
+fn bars_file() -> PathBuf { cache_file().with_file_name("titlebar") }
+/// What's known of it, once a window of this program needs it.
+static BARS: Mutex<Option<Bars>> = Mutex::new(None);
+/// What it said last time. Only the very first time that's asked for here.
+pub fn bars() -> Bars {
+    if let Some(b) = &*BARS.lock().unwrap() { return b.clone(); }
+    let old = std::fs::read_to_string(bars_file());
+    if old.is_err() { refresh_bars(); }
+    BARS.lock().unwrap().get_or_insert_with(|| bars_of(&old.unwrap_or_default())).clone()
+}
+fn bars_of(all: &str) -> Bars {
+    let act = |k: &str| setting(all, &format!("action-{k}-click-titlebar")).unwrap_or_default();
+    Bars { layout: setting(all, "button-layout"), double: act("double"), middle: act("middle"), right: act("right") }
+}
+/// Asks for it again. That takes a process, so it's only for programs that draw one, and not on the window's thread. True if something is new.
+pub fn refresh_bars() -> bool {
+    let all = std::process::Command::new("gsettings").args(["list-recursively", "org.gnome.desktop.wm.preferences"]).stderr(std::process::Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let new: String = all.lines().filter(|l| l.contains("button-layout") || l.contains("-click-titlebar")).flat_map(|l| [l, "\n"]).collect();
+    let file = bars_file();
+    if std::fs::read_to_string(&file).is_ok_and(|old| old != new) || !file.exists() { std::fs::create_dir_all(file.parent().unwrap()).and_then(|()| std::fs::write(&file, &new)).ok(); }
+    let new = Some(bars_of(&new));
+    let mut b = BARS.lock().unwrap();
+    let other = *b != new;
+    *b = new;
+    other
+}
+
 /// Asks `gsettings` and remembers the answer for [`load`]. True when that would say something new.
 pub fn refresh_interface() -> bool {
     let Ok(o) = std::process::Command::new("gsettings").args(["list-recursively", "org.gnome.desktop.interface"]).output() else { return false };
@@ -129,8 +159,11 @@ pub fn refresh_interface() -> bool {
     let (Some(icons), Some(font)) = (get("icon-theme"), get("font-name")) else { return false };
     let new = known(&icons, &font, get("color-scheme").is_some_and(|s| s.contains("dark")), get("enable-animations").is_some_and(|s| s == "false") || reduced());
     let file = cache_file();
+    // Only for those that draw their own.
+    let drawn = BARS.lock().unwrap().is_some();
+    let bars = drawn && refresh_bars();
     let there = std::fs::read_to_string(&file).is_ok_and(|old| old == new) || std::fs::create_dir_all(file.parent().unwrap()).and_then(|()| std::fs::write(&file, &new)).is_ok();
-    there && *KNOWN.lock().unwrap() != new
+    bars || there && *KNOWN.lock().unwrap() != new
 }
 
 pub fn load() -> Theme {
@@ -188,6 +221,12 @@ mod tests {
         assert_eq!(["font-name", "color-scheme", "icon-theme"].map(|k| setting(s, k)), [Some("Noto Sans 11".into()), Some("prefer-dark".into()), None]);
     }
 
+    #[test]
+    fn title_bars_are_as_the_desktop_says() {
+        let s = "org.gnome.desktop.wm.preferences action-double-click-titlebar 'toggle-maximize'\norg.gnome.desktop.wm.preferences button-layout ''\norg.gnome.desktop.wm.preferences action-right-click-titlebar 'menu'\n";
+        assert_eq!(bars_of(s), Bars { layout: Some(String::new()), double: "toggle-maximize".into(), middle: String::new(), right: "menu".into() });
+        assert_eq!(bars_of(""), Bars::default());
+    }
     #[test]
     fn a_still_desktop_is_remembered() {
         assert_eq!(known("Papirus", "Inter 11", true, false), "Papirus\nInter 11\ndark\n");

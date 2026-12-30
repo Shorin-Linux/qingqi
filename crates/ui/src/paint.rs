@@ -8,7 +8,7 @@ use crate::font::{Fonts, Glyph, Style};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u32)]
-pub enum Kind { /** A rounded rectangle, or its outline when `line` isn't 0. */ Rect, /** Soft edge `line` wide. */ Shadow, /** Coverage from the mask atlas. */ Mask, /** Colours from the picture atlas. */ Picture, /** A picture that isn't in an atlas, scaled smoothly. */ Apart }
+pub enum Kind { /** A rounded rectangle, or its outline when `line` isn't 0. */ Rect, /** Soft edge `line` wide. */ Shadow, /** Coverage from the mask atlas. */ Mask, /** Colours from the picture atlas. */ Picture, /** A picture that isn't in an atlas, scaled smoothly. */ Apart, /** Leaves only what's inside a rounded rectangle of all there is so far, for the corners of the window itself. */ Cut }
 
 /// One rectangle on screen, in pixels. Laid out as the vertex shader reads it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -226,6 +226,27 @@ impl Painter {
     pub fn rect(&mut self, rect: [f32; 4], radius: f32, color: [u8; 4]) { self.push(Quad { rect, clip: [0.0; 4], uv: [0.0; 4], color, radius, line: 0.0, kind: Kind::Rect, apart: 0 }); }
     pub fn outline(&mut self, rect: [f32; 4], radius: f32, line: f32, color: [u8; 4]) { self.push(Quad { rect, clip: [0.0; 4], uv: [0.0; 4], color, radius, line, kind: Kind::Rect, apart: 0 }); }
     pub fn shadow(&mut self, r: [f32; 4], radius: f32, blur: f32, color: [u8; 4]) { self.push(Quad { rect: [r[0] - blur, r[1] - blur, r[2] + blur * 2.0, r[3] + blur * 2.0], clip: [0.0; 4], uv: [0.0; 4], color, radius, line: blur, kind: Kind::Shadow, apart: 0 }); }
+
+    /// The colour the frame begins with, in its first corner. None if there isn't one that covers it.
+    pub(crate) fn first(&self) -> Option<[u8; 4]> {
+        let q = self.quads.first().filter(|q| q.rect[0] <= 0.0 && q.rect[1] <= 0.0 && q.color[3] == 255)?;
+        match q.kind {
+            Kind::Rect if q.radius == 0.0 && q.line == 0.0 => Some(q.color),
+            // Blue comes first in those.
+            Kind::Apart => self.find(q.apart)?.data.get(..4).map(|d| [d[2], d[1], d[0], 255]),
+            _ => None,
+        }
+    }
+    /// Takes the corners off everything drawn so far. `which` of them: at the left and the right of the top, then of the bottom.
+    pub(crate) fn round(&mut self, size: (f32, f32), radius: f32, which: [bool; 4]) {
+        let (w, h) = size;
+        let n = Corner::new(radius, w, h).reach.ceil();
+        if n <= 0.0 { return; }
+        for (i, _) in which.into_iter().enumerate().filter(|w| w.1) {
+            let (x, y) = (if i % 2 == 0 { 0.0 } else { w - n }, if i < 2 { 0.0 } else { h - n });
+            self.quads.push(Quad { rect: [0.0, 0.0, w, h], clip: [x, y, x + n, y + n], uv: [0.0; 4], color: [255; 4], radius, line: 0.0, kind: Kind::Cut, apart: 0 });
+        }
+    }
 
     pub fn line(&mut self, text: &str, s: Style) -> Rc<Line> {
         // Borrowing the key would need a second lookup type; names are short.
@@ -448,6 +469,10 @@ fn draw(p: &Painter, q: &Quad, next: Option<&Quad>, out: &mut [u32], width: usiz
                     x += 1;
                 }
             }
+            Kind::Cut => for x in x0..x1 {
+                let k = ((0.5 - edge(x as f32 + 0.5, py, r, corner)).clamp(0.0, 1.0) * 256.0).round() as u32;
+                if k < 256 { let d = &mut row[x as usize]; *d = ((*d & 0xff00ff) * k) >> 8 & 0xff00ff | ((*d >> 8 & 0xff00ff) * k) & 0xff00ff00; }
+            },
             Kind::Shadow => {
                 let beside = thrower.filter(|(n, _)| py > n.rect[1] - 1.0 && py < n.rect[1] + n.rect[3] + 1.0);
                 let part = |x: i32| { let k = (0.5 - edge(x as f32 + 0.5, py, i, corner) / q.line * 0.5).clamp(0.0, 1.0); k * k * (3.0 - 2.0 * k) * 256.0 };
@@ -732,6 +757,29 @@ mod corner_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn corners_come_off_whatever_is_there() {
+        let mut p = Painter::new("sans-serif");
+        p.begin(60.0, 40.0);
+        p.rect([0.0, 0.0, 60.0, 40.0], 0.0, [255, 0, 0, 255]);
+        p.rect([0.0, 0.0, 30.0, 40.0], 0.0, [0, 0, 255, 128]);
+        let full = |p: &Painter| { let mut v = vec![0u32; 2400]; p.draw(&mut v, 60, [0, 0, 60, 40]); v };
+        let was = full(&p);
+        p.round((60.0, 40.0), 16.0, [true, true, false, true]);
+        assert_eq!(p.quads.len(), 5);
+        let now = full(&p);
+        let at = |v: &[u32], x: usize, y: usize| v[y * 60 + x];
+        assert_eq!([at(&now, 0, 0), at(&now, 59, 0), at(&now, 59, 39)], [0; 3]);
+        for (x, y) in [(0, 39), (30, 0), (20, 20), (59, 20), (0, 20)] { assert_eq!(at(&now, x, y), at(&was, x, y), "{x} {y}"); }
+        // Between, every channel is a part of what it was, and nothing gets brighter.
+        assert!(now.iter().zip(&was).all(|(n, w)| (0..4).all(|c| (n >> (c * 8)) & 255 <= (w >> (c * 8)) & 255)));
+        assert!(now.iter().any(|n| (1..255).contains(&(n >> 24))));
+        // Again over only a part of it comes to the same.
+        let mut part = now.clone();
+        for y in 0..12 { part[y * 60..y * 60 + 20].fill(0); }
+        p.draw(&mut part, 60, [0, 0, 20, 12]);
+        assert!(part == now);
+    }
     #[test]
     fn pictures_apart() {
         let px = |v: &[u32]| v.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>();

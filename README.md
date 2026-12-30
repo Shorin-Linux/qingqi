@@ -49,6 +49,25 @@ count!(n, "{n} file", "{n} files", "{n} 个文件");
 
 测试中用 `lang::unpaired` 找出只有中文的文字。
 
+## 标题栏
+
+合成器不画边框、交给程序画时，窗口有自己的按钮、圆角和影子，四边可以拖动改大小。按钮的种类和位置跟随 `org.gnome.desktop.wm.preferences` 的 `button-layout`，双击、中键和右键跟随 `action-*-click-titlebar`。
+
+默认在窗口上方加一条带标题的标题栏。程序有工具栏时，把按钮放进工具栏：
+
+```rust
+fn bars(&self) -> bool { true }
+
+// 画的时候，工具栏的宽度要减去按钮占的 `b.wide()`
+let bar = match w.bar() { Some(b) => b.around(bar, ink, hover, Act::Window), None => bar };
+
+// 按下时
+if w.grip(tree.grip_at(x, y), button, x, y, clicks) { return; }
+
+// 按钮的动作
+Act::Window(c) => w.control(c),
+```
+
 ## 外观设置
 
 圆角、菜单动画和菜单背景的不透明度写在 `~/.config/qingqi/design.conf`，对所有使用清气的程序生效。可以设置的项见 [data/design.conf](data/design.conf)。

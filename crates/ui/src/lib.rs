@@ -5,6 +5,7 @@ pub use qingqi_core::*;
 
 qingqi_core::tests_in_chinese!();
 
+pub mod bar;
 pub mod edit;
 pub mod el;
 pub mod design;

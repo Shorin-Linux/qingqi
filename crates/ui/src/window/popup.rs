@@ -74,6 +74,7 @@ pub(super) struct Open {
     part: Option<Part>,
 }
 impl Open {
+    pub(super) fn id(&self) -> u64 { self.id }
     fn new(sheet: Sheet, scale: u32) -> Self { Open { sheet, id: 0, base: (0.0, 0.0), at: [0.0; 4], side: Side::Below, next: None, place: None, there: None, moves: 0, moved: 0, settled: false, scale, acked: false, waiting: false, dirty: true, shown: None, opens: None, last: Instant::now(), after: None, part: None } }
     /// Which corner of it is at what it belongs to.
     fn corner(&self, place: [f32; 4]) -> (f32, f32) { self.part.as_ref().map_or_else(|| corner(self.at, self.side, place), |p| p.from) }
@@ -202,9 +203,12 @@ impl Window {
     fn positioner(&self, below: Option<&Open>, p: &Popup) -> (XdgPositioner, (f32, f32), [f32; 4]) {
         let (base, room) = below.and_then(|o| o.place).map_or(((0.0, 0.0), (self.size.0 as f32, self.size.1 as f32)), |r| ((r[0], r[1]), (r[2], r[3])));
         let at = within(p.at, room);
+        // The compositor counts from what's above the window.
+        let above = if below.is_some() { 0 } else { self.frame.above() };
+        let base = (base.0, base.1 - above as f32);
         let how = self.shell.create_positioner(&self.q, ());
         how.set_size(p.size.0.ceil().max(1.0) as i32, p.size.1.ceil().max(1.0) as i32);
-        how.set_anchor_rect(at[0], at[1], at[2], at[3]);
+        how.set_anchor_rect(at[0], at[1] + above, at[2], at[3]);
         use ConstraintAdjustment as C;
         let (anchor, gravity, or) = match p.side {
             Side::Below => (Anchor::BottomLeft, Gravity::BottomRight, C::FlipX | C::FlipY),
@@ -216,7 +220,7 @@ impl Window {
         how.set_constraint_adjustment(or | C::SlideX | C::SlideY | C::ResizeY);
         // It's put right again when the screen changes.
         if how.version() >= 3 { how.set_reactive(); }
-        (how, base, [base.0 + at[0] as f32, base.1 + at[1] as f32, at[2] as f32, at[3] as f32])
+        (how, base, [base.0 + at[0] as f32, base.1 + (at[1] + above) as f32, at[2] as f32, at[3] as f32])
     }
 
     /// Where a part of the window goes: right where it is, even if that's not on the screen.
@@ -226,7 +230,7 @@ impl Window {
         how.set_anchor_rect(0, 0, 1, 1);
         how.set_anchor(Anchor::TopLeft);
         how.set_gravity(Gravity::BottomRight);
-        how.set_offset(r[0] as i32, r[1] as i32);
+        how.set_offset(r[0] as i32, r[1] as i32 + self.frame.above());
         how
     }
     /// The parts of the window's new frame that have surfaces of their own.
@@ -245,7 +249,7 @@ impl Window {
                 how.destroy();
                 let Some(sheet) = sheet else { continue };
                 sheet.surface.commit();
-                self.parts.push(Open { part: Some(now), at: l.at, ..Open::new(sheet, scale) });
+                self.parts.push(Open { part: Some(now), at: l.at, base: (0.0, -self.frame.above() as f32), ..Open::new(sheet, scale) });
                 continue;
             };
             if self.parts[i].at != l.at {

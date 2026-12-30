@@ -89,7 +89,7 @@ fn main() {
         let t = Instant::now();
         // Which card the compositor draws with, as in CARD=/dev/dri/renderD128. It has to be said if there are several.
         let card = std::env::var_os("CARD").map(|f| std::os::unix::fs::MetadataExt::rdev(&std::fs::metadata(f).unwrap()));
-        gpu = match std::thread::spawn(move || unsafe { Gpu::new(d as _, w as _, card) }).join().unwrap() { Ok(g) => Some(g), Err(x) => { println!("gpu: {x}"); return; } };
+        gpu = match std::thread::spawn(move || unsafe { Gpu::new(d as _, w as _, card, false) }).join().unwrap() { Ok(g) => Some(g), Err(x) => { println!("gpu: {x}"); return; } };
         println!("gpu ready in {:.1?}", t.elapsed());
         common::mem("gpu ready");
     }

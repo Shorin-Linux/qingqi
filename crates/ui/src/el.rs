@@ -19,6 +19,10 @@ pub struct Text { pub text: String, pub size: f32, pub bold: bool, pub mono: boo
 #[derive(Clone)]
 pub struct Field { pub text: String, hint: String, size: f32, color: Color, dim: Color, select: Color, sel: (usize, usize), pre: std::ops::Range<usize>, pub focused: bool, pub secret: bool, /** Places the caret can be: byte in the drawn text, and points from the left. */ stops: Vec<(usize, f32)>, shift: f32, /** The caret, for the input method. */ pub caret: Rect }
 
+/// Whether a window can be moved by some place in it: not there, only by dragging since something else lies over it, or freely.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Grip { No, Covered, Free }
+
 /// `S` is what a press does: the program's own command type, so a frame needs no boxed closures.
 #[derive(Clone)]
 pub struct El<S> {
@@ -29,14 +33,14 @@ pub struct El<S> {
     fill: Color, hover: Option<Color>, press: Option<Color>, border: Option<(Color, f32)>, shadow: f32, radius: f32,
     /// How far it has appeared, up to 1.
     shown: f32,
-    /** Lies over the window like a menu. */ floats: bool, /** It's what is left of something that has closed. */ pub(crate) gone: bool,
+    /** Free parts of it move the window. */ grip: bool, /** Lies over the window like a menu. */ floats: bool, /** It's what is left of something that has closed. */ pub(crate) gone: bool,
     /// How far it's scrolled, if it scrolls.
     pub scroll: Option<f32>, pub content: f32,
     pub rect: Rect,
 }
 
 pub fn el<S>() -> El<S> {
-    El { key: String::new(), label: String::new(), hint: None, action: None, text: None, pic: None, field: None, kids: vec![], row: false, w: None, h: None, full: (false, false), max_h: f32::MAX, grow: 0.0, gap: 0.0, pad: [0.0; 4], center: (false, false), pin: None, fill: [0; 4], hover: None, press: None, border: None, shadow: 0.0, radius: 0.0, shown: 1.0, floats: false, gone: false, scroll: None, content: 0.0, rect: [0.0; 4] }
+    El { key: String::new(), label: String::new(), hint: None, action: None, text: None, pic: None, field: None, kids: vec![], row: false, w: None, h: None, full: (false, false), max_h: f32::MAX, grow: 0.0, gap: 0.0, pad: [0.0; 4], center: (false, false), pin: None, fill: [0; 4], hover: None, press: None, border: None, shadow: 0.0, radius: 0.0, shown: 1.0, grip: false, floats: false, gone: false, scroll: None, content: 0.0, rect: [0.0; 4] }
 }
 pub fn col<S>() -> El<S> { el() }
 pub fn row<S>() -> El<S> { El { row: true, ..el() } }
@@ -96,6 +100,13 @@ impl<S> El<S> {
     pub fn shadow(mut self, v: f32) -> Self { self.shadow = v; self }
     /// Below 1 it's fainter. It doesn't move: whole pixels are too coarse for a last slow bit of movement, and something large visibly hops then.
     pub fn shown(mut self, v: f32) -> Self { self.shown = v; self }
+    /// Where there's nothing else on it, the window is moved by it like by a title bar. See `grip_at`.
+    pub fn grip(mut self) -> Self { self.grip = true; self }
+    /// Whether the window can be moved by this place. Anything that's pressed, written in or has a ground or a name of its own is no free place, even if it does nothing right now.
+    pub fn grip_at(&self, x: f32, y: f32) -> Grip {
+        let own = |e: &El<S>| e.action.is_some() || e.field.is_some() || e.pic.is_some() || e.fill[3] > 0 || e.hover.is_some() || !e.key.is_empty();
+        if self.hit(x, y, &|e| e.grip || own(e)).is_some_and(|e| e.grip) { Grip::Free } else if self.hit(x, y, &|e| e.grip).is_some_and(|g| g.hit(x, y, &|e| !e.grip && own(e)).is_none()) { Grip::Covered } else { Grip::No }
+    }
     /// Something that opens over the window and looks like a menu, though it's a part of the window. Where menus are seen through, it is as well, and it opens and closes like one.
     pub fn floats(mut self) -> Self { self.floats = true; self }
     pub fn radius(mut self, v: f32) -> Self { self.radius = v; self }

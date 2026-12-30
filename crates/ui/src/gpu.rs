@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use ash::khr::{surface, swapchain, wayland_surface};
 use ash::vk;
 
-use crate::paint::{Painter, Pixels, Quad};
+use crate::paint::{Kind, Painter, Pixels, Quad};
 
 type R<T> = Result<T, String>;
 fn e(w: &'static str) -> impl Fn(vk::Result) -> String { move |r| format!("{w}: {r}") }
@@ -46,6 +46,8 @@ pub struct Gpu {
     smooth: vk::Sampler,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    /// The one that takes the corners off, once there are any to take off.
+    cut: vk::Pipeline,
     buffer: (vk::Buffer, vk::DeviceMemory, *mut u8, usize),
     textures: Vec<Texture>,
     apart: Vec<Own>,
@@ -84,10 +86,11 @@ fn is_card(d: &vk::PhysicalDeviceDrmPropertiesEXT, card: u64) -> bool {
 }
 
 impl Gpu {
-    /// `display` and `surface` are libwayland's own pointers, and must outlive this. `card` is the one the compositor draws with, if it says so: the only one whose pictures it surely can read.
+    /// `display` and `surface` are libwayland's own pointers, and must outlive this. `cuts` says whether corners are to be taken off soon.
+    /// `card` is the one the compositor draws with, if it says so: the only one whose pictures it surely can read.
     /// # Safety
     /// Both have to be live, and nothing else may attach buffers to the surface while this presents.
-    pub unsafe fn new(display: *mut c_void, wl_surface: *mut c_void, card: Option<u64>) -> R<Self> {
+    pub unsafe fn new(display: *mut c_void, wl_surface: *mut c_void, card: Option<u64>, cuts: bool) -> R<Self> {
         unsafe {
             let (number, lib) = driver(Path::new("/sys"), card)?;
             let h = libc::dlopen(lib.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
@@ -127,13 +130,13 @@ impl Gpu {
             let layouts = [sets];
             let push = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::VERTEX, offset: 0, size: 12 }];
             let layout = device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push), None).map_err(e("layout"))?;
-            let pipeline = pipeline(&device, layout)?;
+            let (pipeline, cut) = (pipeline(&device, layout, false)?, if cuts { pipeline(&device, layout, true)? } else { vk::Pipeline::null() });
             // The first frame makes the swapchain. From then on, the compositor may take a buffer of the CPU's for an error,
             // and those keep coming while this runs on its own thread.
             Ok(Gpu {
                 _entry: entry, lib: h, side: instance.get_physical_device_properties(card).limits.max_image_dimension2_d, instance, card, queue, surfaces, surface, swap, chain: vk::SwapchainKHR::null(), views: vec![], images: vec![], drawn: vec![],
                 ready: device.create_semaphore(&Default::default(), None).map_err(e("semaphore"))?, fence: device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(e("fence"))?,
-                pool, cmd, sets, set_pool, set, sampler, smooth, layout, pipeline, buffer: (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut(), 0), textures: vec![], apart: vec![], fresh: vec![], size: (0, 0), device,
+                pool, cmd, sets, set_pool, set, sampler, smooth, layout, pipeline, cut, buffer: (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut(), 0), textures: vec![], apart: vec![], fresh: vec![], size: (0, 0), device,
             })
         }
     }
@@ -284,15 +287,23 @@ impl Gpu {
             if !p.quads.is_empty() { d.cmd_bind_vertex_buffers(self.cmd, 0, &[self.buffer.0], &[0]); 
                 // Everything up to the next picture of its own goes at once.
                 let (mut from, mut now) = (0, 0);
-                while from < p.quads.len() {
+                // The corners come last of all.
+                let end = p.quads.iter().rposition(|q| q.kind != Kind::Cut).map_or(0, |i| i + 1);
+                while from < end {
                     let own = p.quads[from].apart;
-                    let to = p.quads[from..].iter().position(|q| q.apart != own).map_or(p.quads.len(), |n| from + n);
+                    let to = p.quads[from..end].iter().position(|q| q.apart != own).map_or(end, |n| from + n);
                     let set = if own == 0 { Some(self.set) } else { self.apart.iter().find(|o| o.id == own).map(|o| o.set) };
                     if let Some(s) = set {
                         if now != own { d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[s], &[]); now = own; }
                         d.cmd_draw(self.cmd, 4, (to - from) as u32, 0, from as u32);
                     }
                     from = to;
+                }
+                if end < p.quads.len() {
+                    if self.cut == vk::Pipeline::null() { self.cut = pipeline(&d, self.layout, true)?; }
+                    d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.cut);
+                    if now != 0 { d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[self.set], &[]); }
+                    d.cmd_draw(self.cmd, 4, (p.quads.len() - end) as u32, 0, end as u32);
                 }
             }
             d.cmd_end_rendering(self.cmd);
@@ -315,7 +326,8 @@ unsafe fn descriptors(d: &ash::Device, layout: vk::DescriptorSetLayout) -> R<(vk
 }
 const WHOLE: vk::ImageSubresourceRange = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
 
-unsafe fn pipeline(d: &ash::Device, layout: vk::PipelineLayout) -> R<vk::Pipeline> {
+/// `cut`: what it draws is how much stays of what's there.
+unsafe fn pipeline(d: &ash::Device, layout: vk::PipelineLayout, cut: bool) -> R<vk::Pipeline> {
     unsafe {
         let load = |b: &[u8]| { let w: Vec<u32> = b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect(); d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&w), None).map_err(e("shader")) };
         let (v, f) = (load(include_bytes!("../shaders/vert.spv"))?, load(include_bytes!("../shaders/frag.spv"))?);
@@ -329,7 +341,7 @@ unsafe fn pipeline(d: &ash::Device, layout: vk::PipelineLayout) -> R<vk::Pipelin
         let view = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
         let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
         let samples = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let (one, inv) = (vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
+        let (one, inv) = if cut { (vk::BlendFactor::ZERO, vk::BlendFactor::SRC_ALPHA) } else { (vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA) };
         let blend = [vk::PipelineColorBlendAttachmentState::default().blend_enable(true).src_color_blend_factor(one).dst_color_blend_factor(inv).src_alpha_blend_factor(one).dst_alpha_blend_factor(inv).color_write_mask(vk::ColorComponentFlags::RGBA)];
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
@@ -353,6 +365,7 @@ impl Drop for Gpu {
             d.destroy_buffer(self.buffer.0, None);
             d.free_memory(self.buffer.1, None);
             d.destroy_pipeline(self.pipeline, None);
+            d.destroy_pipeline(self.cut, None);
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_pool(self.set_pool, None);
             d.destroy_descriptor_set_layout(self.sets, None);
