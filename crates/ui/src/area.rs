@@ -92,6 +92,7 @@ impl Area {
             Key::Command('z') => { self.undo(!m.shift); Did::Typed }
             Key::Command('y') => { self.undo(false); Did::Typed }
             Key::Up | Key::Down if !m.alt && !m.ctrl => {
+                self.lay(p);
                 let (n, x) = self.row_of(p, self.edit.sel.1);
                 let x = self.x.unwrap_or(x);
                 let to = if *k == Key::Up { n.checked_sub(1) } else { Some(n + 1).filter(|n| *n < self.rows()) };
@@ -102,6 +103,7 @@ impl Area {
                 Did::Moved
             }
             Key::Home | Key::End if !m.alt => {
+                self.lay(p);
                 let (n, _) = self.row_of(p, self.edit.sel.1);
                 let to = match (*k == Key::End, m.ctrl) { (false, true) => 0, (true, true) => self.edit.text.len(), (false, _) => self.place(n).0.start, (true, _) => self.byte_in(p, n, f32::MAX) };
                 self.edit.go(to, m.shift);
@@ -116,11 +118,17 @@ impl Area {
     /// What's typed from here on is another change.
     fn over(&mut self) { if let Some(l) = self.past.last_mut() { l.typed = false; } }
 
-    /// Lays it out for this width and says how high all of it is, in points. To be done before anything that has to do with places.
+    /// Lays it out for this width and says how high all of it is, in points.
     pub fn fit(&mut self, p: &mut Painter, k: f32, w: f32, set: Set) -> f32 {
         let of = ((w * k).max(1.0) as u32, Style { size: (set.size * k * 64.0) as i32, bold: false, mono: false });
         if self.of != Some(of) { self.parts.clear(); self.of = Some(of); }
         (self.set, self.k) = (Some(set), k);
+        self.lay(p);
+        self.rows() as f32 * set.line
+    }
+    /// Whatever has to do with places needs this first: the text may have changed since they were known.
+    fn lay(&mut self, p: &mut Painter) {
+        let Some(of) = self.of else { return };
         let shown = if self.edit.preedit.is_empty() { None } else { Some(self.edit.shown().0) };
         let all: Vec<&str> = shown.as_deref().unwrap_or(&self.edit.text).split('\n').collect();
         // Mostly one part has changed, and those before and after it haven't.
@@ -134,7 +142,6 @@ impl Area {
         }).collect();
         let end = self.parts.len() - last;
         self.parts.splice(first..end, new);
-        self.rows() as f32 * set.line
     }
     fn rows(&self) -> usize { self.parts.iter().map(|p| p.rows.len()).sum() }
     /// The `n`th line: its bytes in the text as it's drawn, and its part.
@@ -176,8 +183,9 @@ impl Area {
     }
 
     /// The byte of the text nearest to a point in the window.
-    pub fn at(&self, p: &mut Painter, x: f32, y: f32) -> usize {
+    pub fn at(&mut self, p: &mut Painter, x: f32, y: f32) -> usize {
         let Some(set) = self.set else { return 0 };
+        self.lay(p);
         let n = ((y - self.rect[1] + self.scroll.at) / set.line).max(0.0) as usize;
         let b = self.byte_in(p, n.min(self.rows().saturating_sub(1)), x - self.rect[0]);
         // Not into what's being composed, which isn't in the text yet.
@@ -198,6 +206,7 @@ impl Area {
     /// Paints it into its place, scrolled so that the caret can be seen if that has moved. Returns where the caret is, for the input method.
     pub fn paint(&mut self, p: &mut Painter, r: Rect, ink: &Ink, hint: &str) -> Rect {
         let Some((set, (_, st))) = self.set.zip(self.of) else { return r };
+        self.lay(p);
         let (k, high) = (self.k, set.line);
         self.rect = r;
         self.scroll.fit(r[3], self.rows() as f32 * high);
@@ -386,12 +395,24 @@ mod tests {
         a.compose("ni hao".into());
         a.fit(&mut p, 1.0, 200.0, SET);
         a.paint(&mut p, [0.0, 0.0, 200.0, 22.0], &Ink { text: [0; 4], hint: [0; 4], select: [0; 4] }, "");
-        assert_eq!((a.text(), a.at(&mut p, 199.0, 1.0), a.is_empty()), ("ab", 2, false));
+        assert_eq!((a.at(&mut p, 199.0, 1.0), a.text(), a.is_empty()), (2, "ab", false));
         a.compose(String::new());
         a.typed("你好");
         assert_eq!((a.text(), a.edit.sel.1), ("a你好b", 7));
         a.erase_around(3, 0);
         assert_eq!(a.text(), "a你b");
+    }
+    #[test]
+    fn keys_that_come_before_it_is_drawn_again() {
+        let (mut a, mut p) = area("第一行字\n第二行字", 400.0);
+        let n = Mods::default();
+        for k in [Key::Backspace, Key::Backspace, Key::Up] { a.press(&mut p, &k, n); }
+        assert_eq!(&a.text()[..a.edit.sel.1], "第一");
+        a.insert("短\n");
+        a.press(&mut p, &Key::End, n);
+        a.press(&mut p, &Key::Down, n);
+        a.set("好");
+        assert_eq!(a.at(&mut p, 300.0, 300.0), 3);
     }
     #[test]
     fn only_what_changed_is_laid_out_again() {
