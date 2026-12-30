@@ -83,13 +83,28 @@ pub fn for_mime<'a>(apps: &'a [App], mime: &str) -> Vec<&'a App> {
     out
 }
 
-/// Starts a program that outlives bowu and stays out of its terminal.
+/// Starts a program that outlives this one and stays out of its terminal.
 pub fn spawn(cmd: &mut Command) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().map_err(|e| format!("{}：{e}", cmd.get_program().to_string_lossy()))?;
     // Collects it when it ends, so no zombie stays behind.
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+/// The terminal the user likes best.
+pub fn terminal() -> Option<PathBuf> {
+    let own = std::env::var("TERMINAL").ok().filter(|t| !t.is_empty());
+    // xdg-terminal-exec follows the terminal chosen for the desktop.
+    std::iter::once("xdg-terminal-exec").chain(own.as_deref()).chain(["kitty", "foot", "ghostty", "alacritty", "wezterm", "konsole", "gnome-terminal", "xfce4-terminal", "xterm"]).find_map(crate::find_program)
+}
+/// A command that shows in a terminal of its own.
+pub fn in_terminal(cmd: &[std::ffi::OsString]) -> Option<Command> {
+    let t = terminal()?;
+    let mut c = Command::new(&t);
+    match t.file_name().and_then(|n| n.to_str()) { Some("xdg-terminal-exec") => {} Some("gnome-terminal") => { c.arg("--"); } Some("xfce4-terminal") => { c.arg("-x"); } _ => { c.arg("-e"); } }
+    c.args(cmd);
+    Some(c)
 }
 
 pub fn open(paths: &[PathBuf]) -> Result<(), String> { spawn(Command::new("gio").arg("open").args(paths)) }

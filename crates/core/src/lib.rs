@@ -1,32 +1,30 @@
-//! Everything bowu does that isn't drawing: listing, file operations, GTK theme, MIME, menu actions.
+//! What programs need with or without a window: folders, the desktop's theme, icons, programs and types, helpers and D-Bus.
 
-pub mod actions;
 pub mod apps;
-pub mod archive;
 pub mod bus;
-pub mod custom;
-mod disk;
-pub mod drives;
-pub mod front;
 pub mod icons;
-pub mod list;
 pub mod memory;
 pub mod mime;
-mod numbers;
-pub mod office;
-pub mod ops;
-pub mod peek;
-pub mod pinyin;
-pub mod places;
+pub mod pictures;
 pub mod process;
-pub mod remote;
+pub mod shut;
 pub mod theme;
-pub mod thumbs;
-pub mod trash;
-pub mod xml;
 pub mod watch;
+pub mod xml;
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+static NAME: OnceLock<&'static str> = OnceLock::new();
+/// What the program is called. Its folder for caches, its folders for unfinished work and what it says on stderr go by that,
+/// and with `NAME_CPU` in the environment its windows are drawn without the GPU. To be said first of all, as only the first time counts.
+pub fn set_name(n: &'static str) { NAME.set(n).ok(); }
+/// The name of its file, if it never said.
+pub fn name() -> &'static str {
+    NAME.get_or_init(|| std::env::current_exe().ok().and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned().leak() as &str)).unwrap_or("program"))
+}
+/// Whether the user wants no GPU.
+pub fn without_gpu() -> bool { std::env::var_os(format!("{}_CPU", name().to_uppercase().replace('-', "_"))).is_some() }
 
 pub fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into())
@@ -85,24 +83,6 @@ pub fn from_uri(uri: &str) -> Option<PathBuf> {
     if !path.starts_with('/') { return None; }
     let bytes: Vec<u8> = percent_encoding::percent_decode_str(path).collect();
     Some(std::ffi::OsString::from_vec(bytes).into())
-}
-
-/// Text in another encoding, by the C library. None if it isn't valid in it. With `cut`, the last character may be incomplete.
-pub(crate) fn convert(b: &[u8], from: &std::ffi::CStr, cut: bool) -> Option<String> {
-    let mut out = vec![0u8; b.len() * 4 + 16];
-    // SAFETY: both buffers outlive the call, which is told how long they are.
-    unsafe {
-        let c = libc::iconv_open(c"UTF-8".as_ptr(), from.as_ptr());
-        if c as isize == -1 { return None; }
-        let (mut i, mut n, mut o, mut left) = (b.as_ptr() as *mut libc::c_char, b.len(), out.as_mut_ptr().cast::<libc::c_char>(), out.len());
-        let r = libc::iconv(c, &mut i, &mut n, &mut o, &mut left);
-        let short = r == usize::MAX && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL);
-        libc::iconv_close(c);
-        if !(cut && short && n < 4) && (r == usize::MAX || n > 0) { return None; }
-        let used = out.len() - left;
-        out.truncate(used);
-    }
-    String::from_utf8(out).ok()
 }
 
 pub fn human_size(n: u64) -> String {

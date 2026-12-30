@@ -126,7 +126,7 @@ impl Msg {
     pub fn reply(&self, f: impl FnOnce(&Msg)) {
         let mut p = null_mut();
         let r = check(unsafe { (api().sd_bus_message_new_method_return)(self.0, &mut p) }).and_then(|_| { let m = Msg(p); f(&m); check(unsafe { (api().sd_bus_send)(null_mut(), m.0, null_mut()) }) });
-        if let Err(e) = r { eprintln!("bowu: D-Bus 回复失败：{e}"); }
+        if let Err(e) = r { eprintln!("{}: D-Bus 回复失败：{e}", crate::name()); }
     }
 }
 

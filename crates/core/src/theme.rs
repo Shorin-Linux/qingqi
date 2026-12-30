@@ -87,7 +87,7 @@ fn eval(s: &str, defs: &Defs, depth: u8) -> Option<Rgba> {
     }
 }
 
-fn cache_file() -> PathBuf { crate::cache_dir().join("bowu/interface") }
+fn cache_file() -> PathBuf { crate::cache_dir().join(crate::name()).join("interface") }
 
 /// What this program knows of it. Another one may have asked before, and written it down.
 static KNOWN: Mutex<String> = Mutex::new(String::new());

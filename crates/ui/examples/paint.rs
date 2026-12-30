@@ -1,5 +1,5 @@
 //! Draws a made-up folder and reports time and memory: `paint out.ppm [scale]`.
-use bowu_ui::paint::Painter;
+use qingqi::paint::Painter;
 use std::time::Instant;
 mod common;
 use common::{frame, mem};

@@ -536,7 +536,7 @@ impl Window {
         for b in &mut self.buffers { b.old = owed(b.old, new, b.size, size); }
         if let Some(r) = &self.coming && let Ok(g) = r.try_recv() {
             self.coming = None;
-            match g { Ok(g) => self.gpu = Some(g), Err(e) => { eprintln!("bowu: 不用显卡：{e}"); self.no_gpu = true; } }
+            match g { Ok(g) => self.gpu = Some(g), Err(e) => { eprintln!("{}: 不用显卡：{e}", qingqi_core::name()); self.no_gpu = true; } }
         }
         if let Some(v) = &self.view { v.set_destination(self.size.0, self.size.1); }
         if self.gpu.is_some() {
@@ -546,7 +546,7 @@ impl Window {
             let r = if g.size != size { g.resize(size) } else { Ok(()) }.and_then(|()| g.draw(p)).and_then(|ok| if ok { Ok(true) } else { g.resize(size)?; g.draw(p) });
             match r {
                 Ok(true) => { self.buffers.clear(); return; }
-                r => { eprintln!("bowu: 显卡出错，改用 CPU：{r:?}"); self.gpu = None; self.no_gpu = true; }
+                r => { eprintln!("{}: 显卡出错，改用 CPU：{r:?}", qingqi_core::name()); self.gpu = None; self.no_gpu = true; }
             }
         } else if self.streak >= 4 && self.coming.is_none() && !self.no_gpu {
             let (d, s, w, (tx, rx)) = (self.conn.backend().display_ptr() as usize, self.surface.id().as_ptr() as usize, self.waker.clone(), mpsc::channel());
@@ -593,7 +593,7 @@ fn shm(g: &GlobalList, q: &QueueHandle<Window>, size: (u32, u32)) -> Option<(wl_
     let len = size.0 as usize * size.1 as usize * 4;
     let shm: wl_shm::WlShm = g.bind(q, 1..=1, ()).ok()?;
     // SAFETY: a new file of our own, sized before anything maps it.
-    let fd = unsafe { let f = libc::memfd_create(c"bowu".as_ptr(), libc::MFD_CLOEXEC); if f < 0 { return None; } let f = OwnedFd::from_raw_fd(f); if libc::ftruncate(f.as_raw_fd(), len as i64) != 0 { return None; } f };
+    let fd = unsafe { let f = libc::memfd_create(c"window".as_ptr(), libc::MFD_CLOEXEC); if f < 0 { return None; } let f = OwnedFd::from_raw_fd(f); if libc::ftruncate(f.as_raw_fd(), len as i64) != 0 { return None; } f };
     let pool = shm.create_pool(fd.as_fd(), len as i32, q, ());
     let wl = pool.create_buffer(0, size.0 as i32, size.1 as i32, size.0 as i32 * 4, wl_shm::Format::Argb8888, q, ());
     pool.destroy();
@@ -683,7 +683,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let (sent, inbox) = mpsc::channel();
     let mut w = Window {
         conn: conn.clone(), q: q.clone(), globals, surface, view, top, shell: base, xdg: xs, popups: vec![], leaving: vec![], light: false, effects: None, blurs: false, seats: vec![], active: 0, size, fixed: (size == min).then_some(size), past: vec![size], held: false, early: true, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
-        gpu: None, coming: None, no_gpu: std::env::var_os("BOWU_CPU").is_some(), streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], keys: Keys::default(), waker, timer: None, sent, inbox, next: 0,
+        gpu: None, coming: None, no_gpu: qingqi_core::without_gpu(), streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], keys: Keys::default(), waker, timer: None, sent, inbox, next: 0,
         click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, name: None, exported: None, ghost: None,
     };
     for g in w.globals.contents().clone_list() { if g.interface == "wl_seat" { let r = w.globals.registry().clone(); w.add_seat(&r, g.name, g.version, &q); } }

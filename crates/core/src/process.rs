@@ -3,10 +3,12 @@
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
-use crate::ops::Progress;
+/// How far something is, and whether it's to stop.
+#[derive(Default)]
+pub struct Progress { pub done: AtomicU64, pub total: AtomicU64, pub cancel: AtomicBool }
 
 /// As much of a line is passed on. There are programs that never end theirs.
 const LINE: usize = 1 << 16;
@@ -55,7 +57,7 @@ pub fn run(c: &mut Command, input: &str, p: &Progress, tick: impl Fn(u32), line:
     })
 }
 
-/// Has the kernel stop `c` when the thread that starts it ends, which covers bowu being killed or crashing.
+/// Has the kernel stop `c` when the thread that starts it ends, which covers this program being killed or crashing.
 /// That thread has to wait for `c`, as `run` does.
 pub fn die_with_us(c: &mut Command) {
     use std::os::unix::process::CommandExt;
@@ -103,7 +105,7 @@ pub fn remove(dir: &Path) -> io::Result<()> {
             // It has to allow being moved.
             drop(open(d.as_fd(), &n)?);
             *next += 1;
-            renameat(d, &n, top, format!(".bowu-up-{next}"))?;
+            renameat(d, &n, top, format!(".{}-up-{next}", crate::name()))?;
         }
         Ok(())
     }
@@ -123,7 +125,7 @@ impl TempDir {
     pub fn new(dir: &Path) -> io::Result<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         loop {
-            let p = dir.join(format!(".bowu-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed)));
+            let p = dir.join(format!(".{}-{}-{}", crate::name(), std::process::id(), NEXT.fetch_add(1, Relaxed)));
             match std::fs::create_dir(&p) { Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {} r => return r.map(|()| TempDir(p)) }
         }
     }
@@ -131,7 +133,7 @@ impl TempDir {
     /// Removes those in `dir` whose programs were killed. The name says whose it was.
     pub fn sweep(dir: &Path) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let whose = e.file_name().to_str().and_then(|n| n.strip_prefix(".bowu-")?.split('-').next()?.parse::<u32>().ok());
+            let whose = e.file_name().to_str().and_then(|n| n.strip_prefix('.')?.strip_prefix(crate::name())?.strip_prefix('-')?.split('-').next()?.parse::<u32>().ok());
             if whose.is_some_and(|p| !Path::new("/proc").join(p.to_string()).exists()) && e.file_type().is_ok_and(|t| t.is_dir()) { drop(TempDir(e.path())); }
         }
     }
@@ -154,17 +156,18 @@ mod tests {
 
     #[test]
     fn what_a_killed_one_left_goes() {
+        crate::set_name("prog");
         let d = tempfile::tempdir().unwrap();
         let mine = TempDir::new(d.path()).unwrap();
         // No process has a number as high.
-        for n in [".bowu-4194305-0", ".bowu-4194305-1/in", ".bowu-x-1", ".bowu", "bowu-4194305-0"] { std::fs::create_dir_all(d.path().join(n)).unwrap(); }
-        std::fs::write(d.path().join(".bowu-4194305-1/in/file"), "x").unwrap();
-        std::fs::set_permissions(d.path().join(".bowu-4194305-1/in"), std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
-        std::os::unix::fs::symlink(d.path().join(".bowu-x-1"), d.path().join(".bowu-4194305-2")).unwrap();
+        for n in [".prog-4194305-0", ".prog-4194305-1/in", ".prog-x-1", ".prog", "prog-4194305-0"] { std::fs::create_dir_all(d.path().join(n)).unwrap(); }
+        std::fs::write(d.path().join(".prog-4194305-1/in/file"), "x").unwrap();
+        std::fs::set_permissions(d.path().join(".prog-4194305-1/in"), std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
+        std::os::unix::fs::symlink(d.path().join(".prog-x-1"), d.path().join(".prog-4194305-2")).unwrap();
         TempDir::sweep(d.path());
         let mut left: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().path()).collect();
         left.sort();
-        let mut want = vec![mine.path().to_owned(), d.path().join(".bowu"), d.path().join(".bowu-4194305-2"), d.path().join(".bowu-x-1"), d.path().join("bowu-4194305-0")];
+        let mut want = vec![mine.path().to_owned(), d.path().join(".prog"), d.path().join(".prog-4194305-2"), d.path().join(".prog-x-1"), d.path().join("prog-4194305-0")];
         want.sort();
         assert_eq!(left, want);
     }
@@ -188,7 +191,7 @@ mod tests {
                 if n % 5 == 0 { rustix::fs::fchmod(&at, Mode::empty()).unwrap(); }
                 at = next;
             }
-            std::fs::set_permissions(top.join("a/b"), std::os::unix::fs::PermissionsExt::from_mode(0)).ok();
+            std::fs::set_permissions(top.join("a/b"), std::os::unix::fs::PermissionsExt::from_mode(0o000)).ok();
             remove(&top).unwrap();
             assert!(top.symlink_metadata().is_err());
         }

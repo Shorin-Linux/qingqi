@@ -1,7 +1,7 @@
 //! A real window: first frame by CPU, then scrolling by GPU, then the GPU let go.
 //! `window [seconds of scrolling] [cpu]`
 mod common;
-use bowu_ui::{gpu::Gpu, paint::Painter};
+use qingqi::{gpu::Gpu, paint::Painter};
 use std::{os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd}, time::{Duration, Instant}};
 use wayland_client::{*, globals::{GlobalListContents, registry_queue_init}, protocol::*};
 use wayland_protocols::{wp::{fractional_scale::v1::client::*, viewporter::client::*}, xdg::shell::client::*};
@@ -24,7 +24,7 @@ impl Shared {
     fn new(shm: &wl_shm::WlShm, q: &QueueHandle<S>, w: usize, h: usize) -> Self {
         let len = w * h * 4;
         unsafe {
-            let fd = OwnedFd::from_raw_fd(libc::memfd_create(c"bowu".as_ptr(), libc::MFD_CLOEXEC));
+            let fd = OwnedFd::from_raw_fd(libc::memfd_create(c"window".as_ptr(), libc::MFD_CLOEXEC));
             assert_eq!(libc::ftruncate(fd.as_raw_fd(), len as i64), 0);
             let at = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), 0);
             assert_ne!(at, libc::MAP_FAILED);
@@ -55,8 +55,8 @@ fn main() {
     let _scale = scales.get_fractional_scale(&surface, &q, ());
     let xs = base.get_xdg_surface(&surface, &q, ());
     let top = xs.get_toplevel(&q, ());
-    top.set_app_id("bowu-ui-test".into());
-    top.set_title("bowu-ui-test".into());
+    top.set_app_id("qingqi-test".into());
+    top.set_title("qingqi-test".into());
     if std::env::var_os("MAX").is_some() { top.set_fullscreen(None); }
     surface.commit();
     let mut s = S { scale: 120, size: (1000, 740), ..S::default() };
@@ -117,7 +117,7 @@ fn main() {
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u); }
     println!("cpu so far {} ms", (u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000 + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1000);
     common::mem("scrolling");
-    bowu_core::memory::release();
+    qingqi::memory::release();
     common::mem("dropped, gpu on");
     drop(b);
     // Back to a CPU frame, so nothing on screen belongs to the driver any more.
@@ -130,7 +130,7 @@ fn main() {
     queue.roundtrip(&mut s).unwrap();
     unsafe { libc::malloc_trim(0); }
     common::mem("gpu let go");
-    bowu_core::memory::release();
+    qingqi::memory::release();
     common::mem("pages dropped");
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
     let mut libs: Vec<&str> = maps.lines().filter_map(|l| l.split('/').next_back().filter(|n| n.contains(".so"))).collect();

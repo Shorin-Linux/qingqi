@@ -1,4 +1,4 @@
-use bowu_ui::{font::Style, paint::Painter};
+use qingqi::{font::Style, paint::Painter};
 pub fn mem(w: &str) {
     let s = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap();
     let g = |k: &str| s.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)?.parse::<f32>().ok()).unwrap_or(0.0) / 1024.0;

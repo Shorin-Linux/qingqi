@@ -1,6 +1,6 @@
 //! Decoding pictures in a helper process, so the libraries for it never stay in our memory.
 //!
-//! The helper is this program run with `--pictures`. It gets one request per line and answers each
+//! The helper is this program itself, run in a way that has it call `serve`. It gets one request per line and answers each
 //! with a header and pixels. It ends when its input closes, which happens once nothing is waiting.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -14,8 +14,8 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 /// As long as one picture may take. Those far away have to come over the wire first.
-const LIMIT: Duration = Duration::from_secs(10);
-const FAR: u32 = 6;
+pub const LIMIT: Duration = Duration::from_secs(10);
+pub const FAR: u32 = 6;
 /// One nobody wants any more may still finish in this time, which is quicker than a new helper.
 const GRACE: Duration = Duration::from_millis(300);
 
@@ -30,6 +30,8 @@ pub fn cut([w, h]: [u32; 2]) -> [u32; 2] {
 }
 
 pub type P = *mut c_void;
+/// A symbol on an area of 16 by 16, by its name: how SVG is to draw it, and its path.
+pub type Symbols = fn(&str) -> Option<(&'static str, &'static str)>;
 /// Width, height, the file's own size and the pixels.
 pub type Drawn = (u32, u32, (u32, u32), Vec<u8>);
 
@@ -41,11 +43,7 @@ pub struct Got { pub id: u32, pub w: u32, pub h: u32, pub mask: bool, /** The pi
 pub struct Pictures(mpsc::Sender<Want>);
 
 impl Pictures {
-    pub fn new(done: impl Fn(Got) + Send + 'static) -> Self {
-        // Not by its path: an update may have put another version there.
-        Self::with(|| { let mut c = Command::new("/proc/self/exe"); c.arg("--pictures"); c }, |f| LIMIT * if bowu_core::remote::is_remote(f) { FAR } else { 1 }, done)
-    }
-    /// With another helper, and how long it may take for a file.
+    /// `helper` starts one, `limit` is how long it may take for a file.
     pub fn with(helper: impl Fn() -> Command + Send + 'static, limit: impl Fn(&Path) -> Duration + Send + 'static, done: impl Fn(Got) + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel::<Want>();
         std::thread::spawn(move || {
@@ -130,7 +128,8 @@ pub fn confine() {
 }
 
 /// The helper's side. `icons` if that's all it's for: they're small and plain, so a PNG is read the quick way.
-pub fn serve(icons: bool) {
+/// `own` has the program's own symbols, asked for as `own:name`.
+pub fn serve(icons: bool, own: Symbols) {
     confine();
     crate::shut::shut_in(crate::shut::Needs::Programs);
     let mut out = std::io::stdout().lock();
@@ -138,7 +137,7 @@ pub fn serve(icons: bool) {
         let mut w = l.split(' ');
         let (Some(px), Some(high), Some(mask), Some(hex)) = (w.next().and_then(|v| v.parse().ok()), w.next().and_then(|v| v.parse().ok()), w.next(), w.next()) else { return };
         if px == 0 { for l in [c"librsvg-2.so.2", c"libcairo.so.2"] { Lib::open(l); } }
-        if give(&mut out, &if px == 0 { None } else { decode(&unhex(hex), px, high, mask == "1", icons) }.unwrap_or_default()).is_err() { return; }
+        if give(&mut out, &if px == 0 { None } else { decode(&unhex(hex), px, high, mask == "1", icons, own) }.unwrap_or_default()).is_err() { return; }
     }
 }
 
@@ -149,30 +148,24 @@ impl Lib {
     /// `F` has to be the function's real type.
     pub unsafe fn get<F: Copy>(&self, n: &CStr) -> Option<F> { let f = unsafe { libc::dlsym(self.0, n.as_ptr()) }; (!f.is_null()).then(|| unsafe { std::mem::transmute_copy(&f) }) }
 }
+/// Calls a function of a library: the library, its name, its type and what it gets. Leaves with None if it isn't there.
+#[macro_export]
 macro_rules! call { ($l:expr, $n:literal, ($($t:ty),*) $(-> $r:ty)?, $($a:expr),*) => { ($l.get::<unsafe extern "C" fn($($t),*) $(-> $r)?>($n)?)($($a),*) } }
-pub(crate) use call;
+pub use crate::call;
 
 /// Premultiplied BGRA, or coverage for a mask, at most `px` wide and `high` high.
-fn decode(f: &Path, px: u32, high: u32, mask: bool, quick: bool) -> Option<Drawn> {
+fn decode(f: &Path, px: u32, high: u32, mask: bool, quick: bool, own: Symbols) -> Option<Drawn> {
     let path = CString::new(f.as_os_str().as_bytes()).ok()?;
     let svg = f.as_os_str().as_bytes().starts_with(b"own:") || f.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
-    let (w, h, full, d) = if svg { drawn(&path, px, high) } else { None }.or_else(|| read(&path, px, high, quick))?;
+    let (w, h, full, d) = if svg { drawn(&path, px, high, own) } else { None }.or_else(|| read(&path, px, high, quick))?;
     Some((w, h, full, if mask { d.chunks_exact(4).map(|p| p[3]).collect() } else { d }))
 }
 
-fn drawn(path: &CStr, px: u32, high: u32) -> Option<Drawn> {
+fn drawn(path: &CStr, px: u32, high: u32, own: Symbols) -> Option<Drawn> {
     let (r, c, g) = (Lib::open(c"librsvg-2.so.2")?, Lib::open(c"libcairo.so.2")?, Lib::open(c"libgobject-2.0.so.0")?);
     // SAFETY: the types are those in librsvg's and cairo's headers, and results are checked before use.
     unsafe {
-        let own = match path.to_bytes() {
-            b"own:format-text-code-symbolic" => Some(("fill='none' stroke='#fff' stroke-width='1.6'", "M4 5 1 8l3 3M12 5l3 3-3 3M9.5 2.5l-3 11")),
-            b"own:winc-symbolic" => Some(("fill='none' stroke='#fff' stroke-width='1.6'", "M1.500 4 4.600 12.500 8 5l3.400 7.500L14.500 4")),
-            // The theme's "copy" with a slash cut out of the front sheet, so both weigh the same.
-            b"own:copy-path-symbolic" => Some(("fill='#fff' fill-rule='evenodd'", "M3 1h8a1 1 0 0 1 1 1v1H4v9H3a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1zM6 4h8a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM10.700 6h2l-3.400 8h-2z")),
-            b"own:github-symbolic" => Some(("fill='#fff' fill-rule='evenodd'", "M8 .2a7.8 7.8 0 0 0-2.47 15.2c.39.07.53-.17.53-.38v-1.34c-2.17.47-2.63-1.05-2.63-1.05-.36-.9-.87-1.14-.87-1.14-.71-.48.05-.47.05-.47.78.06 1.2.8 1.2.8.7 1.2 1.83.85 2.28.65.07-.5.27-.85.5-1.05-1.73-.2-3.55-.87-3.55-3.86 0-.85.3-1.55.8-2.1-.08-.2-.35-.99.08-2.06 0 0 .66-.21 2.15.8a7.45 7.45 0 0 1 3.92 0c1.49-1.01 2.15-.8 2.15-.8.43 1.07.16 1.86.08 2.06.5.55.8 1.25.8 2.1 0 3-1.82 3.66-3.56 3.85.28.24.53.72.53 1.45v2.15c0 .21.14.45.54.38A7.8 7.8 0 0 0 8 .2z")),
-            b"own:columns-symbolic" => Some(("fill='none' stroke='#fff' stroke-width='1.200'", "M2.600 2.600h10.800v10.800h-10.800zM6.200 2.600v10.800M9.800 2.600v10.800")),
-            _ => None,
-        };
+        let own = path.to_str().ok().and_then(|p| own(p.strip_prefix("own:")?));
         let svg = if let Some((how, d)) = own {
             let s = format!("<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'><path d='{d}' {how} stroke-linecap='round' stroke-linejoin='round'/></svg>");
             call!(r, c"rsvg_handle_new_from_data", (*const u8, usize, P) -> P, s.as_ptr(), s.len(), null_mut())
@@ -329,7 +322,7 @@ fn read(path: &CStr, px: u32, high: u32, quick: bool) -> Option<Drawn> {
     }
 }
 
-/// A pixbuf's size and its pixels, as bowu draws them.
+/// A pixbuf's size and its pixels, as they're drawn here.
 /// # Safety
 /// `t` has to be a pixbuf.
 pub unsafe fn bytes(p: &Lib, t: P) -> Option<(u32, u32, Vec<u8>)> {
@@ -366,7 +359,7 @@ mod tests {
     fn a_small_jpeg_xl_is_drawn_here() {
         // Eight by four: red on the left, and on the right blue that's half there.
         const PICTURE: [u8; 43] = [255, 10, 24, 112, 176, 18, 8, 0, 16, 0, 124, 0, 75, 24, 139, 21, 194, 73, 67, 162, 76, 165, 3, 0, 76, 205, 205, 5, 68, 0, 200, 191, 254, 170, 201, 255, 244, 247, 97, 0, 0, 0, 0];
-        let d = std::env::temp_dir().join(format!("bowu-jxl-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("jxl-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let p = |n: &str, b: &[u8]| { let p = d.join(n); std::fs::write(&p, b).unwrap(); std::ffi::CString::new(p.into_os_string().into_encoded_bytes()).unwrap() };
         let good = p("a.jxl", &PICTURE);

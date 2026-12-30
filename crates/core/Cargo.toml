@@ -1,12 +1,14 @@
 [package]
-name = "bowu-core"
+name = "qingqi-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+description = "The part of qingqi for programs with or without a window"
 
 [dependencies]
 libc = "0.2"
 percent-encoding = "2.3.2"
-rustix = { version = "1.1.7", features = ["fs", "net", "process"] }
+rustix = { version = "1.1.7", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

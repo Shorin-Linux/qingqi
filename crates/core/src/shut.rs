@@ -53,7 +53,6 @@ pub fn shut_in(n: Needs) {
 
 /// Has `c` keep away from everything outside that isn't a file: it can't send signals there, nor reach any server that listens
 /// without a path, which is where X is. It can still do all else, also begin a jail of its own.
-#[allow(dead_code)]
 pub fn apart(c: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
     if std::fs::metadata("/usr/bin/bwrap").is_ok_and(|m| m.mode() & 0o4000 != 0) { return; }
@@ -162,7 +161,7 @@ mod tests {
     /// Whether it can write a file, start a program, reach a server of this machine and one of the network. It can always read.
     fn can(n: Needs) -> [bool; 4] {
         // A short path, as those of sockets have to be.
-        let d = std::env::temp_dir().join(format!("bowu-shut-{}-{n:?}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("shut-{}-{n:?}", std::process::id()));
         std::fs::create_dir(&d).unwrap();
         std::fs::write(d.join("old"), "x").unwrap();
         let (_near, far) = (UnixListener::bind(d.join("server")).unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
@@ -193,7 +192,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn files_stay_as_they_are() {
         use std::os::unix::ffi::OsStrExt;
-        let d = std::env::temp_dir().join(format!("bowu-keep-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("keep-{}", std::process::id()));
         std::fs::create_dir(&d).unwrap();
         for n in [Needs::Nothing, Needs::Reader, Needs::Sound, Needs::Programs] {
             let f = d.join(format!("{n:?}"));

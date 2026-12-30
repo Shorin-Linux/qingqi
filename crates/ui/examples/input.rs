@@ -1,6 +1,6 @@
 //! Prints every event, scrolls a made-up folder, and edits a line of text.
 mod common;
-use bowu_ui::{edit::TextEdit, keys::Key, paint::Painter, window::*};
+use qingqi::{edit::TextEdit, keys::Key, paint::Painter, window::*};
 struct T { edit: TextEdit, off: f32, held: Option<(f32, f32)> }
 impl Program for T {
     fn event(&mut self, e: Event, w: &mut Window) {
@@ -23,11 +23,11 @@ impl Program for T {
     }
     fn draw(&mut self, p: &mut Painter, w: &mut Window, s: (f32, f32), k: f32) {
         common::frame(p, s.0, s.1, k, self.off * k);
-        let st = bowu_ui::font::Style { size: (15.0 * k * 64.0) as i32, bold: false, mono: false };
+        let st = qingqi::font::Style { size: (15.0 * k * 64.0) as i32, bold: false, mono: false };
         let l = p.line(&self.edit.shown().0, st);
         p.text(&l, st, 210.0 * k, 32.0 * k, [255; 4]);
         w.set_ime(Some([210.0 + l.width / k, 16.0, 1.0, 20.0]));
     }
-    fn idle(&mut self) { bowu_core::memory::release(); common::mem("idle"); }
+    fn idle(&mut self) { qingqi::memory::release(); common::mem("idle"); }
 }
-fn main() { run("bowu-ui-test", "bowu-ui-test", None, (1000, 740), (480, 320), "Adwaita Sans", |_| T { edit: TextEdit::new(""), off: 0.0, held: None }).unwrap(); }
+fn main() { run("qingqi-test", "qingqi-test", None, (1000, 740), (480, 320), "Adwaita Sans", |_| T { edit: TextEdit::new(""), off: 0.0, held: None }).unwrap(); }
