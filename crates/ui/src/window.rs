@@ -658,6 +658,7 @@ impl Drop for Buffer { fn drop(&mut self) { self.wl.destroy(); } }
 pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, i32), min: (i32, i32), family: &str, make: impl FnOnce(&mut Window) -> A) -> Result<(), String> {
     let e = |x: &dyn std::fmt::Display| x.to_string();
     let fonts = std::thread::spawn(crate::font::prepare);
+    crate::design::load();
     let conn = Connection::connect_to_env().map_err(|x| e(&x))?;
     let (globals, mut queue) = registry_queue_init::<Window>(&conn).map_err(|x| e(&x))?;
     let q = queue.handle();
@@ -692,6 +693,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let mut app = make(&mut w);
     fonts.join().ok();
     let mut p = Painter::new(family);
+    let mut look = None;
     while !w.closed {
         queue.dispatch_pending(&mut w).map_err(|x| e(&x))?;
         let now = Instant::now();
@@ -718,13 +720,18 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
             if !w.popups.is_empty() { w.redraw_popups(); continue; }
         }
         conn.flush().ok();
+        // Only once there's something to be seen, so that nobody waits for it. What has changed since the start is noticed here.
+        if look.is_none() && w.began.is_some() { look = Some(crate::design::Watch::new()); if crate::design::load() { w.redraw(); continue; } }
+        let watch = look.as_mut().and_then(Option::as_mut);
         let Some(guard) = queue.prepare_read() else { continue };
-        let next = w.seats.iter().filter_map(|s| s.2.repeat.map(|r| r.1)).chain(w.timer).chain(w.leaving_until()).chain((resting && !w.idle).then_some(w.last + rest)).min();
+        let next = w.seats.iter().filter_map(|s| s.2.repeat.map(|r| r.1)).chain(w.timer).chain(w.leaving_until()).chain(watch.as_ref().and_then(|l| l.next())).chain((resting && !w.idle).then_some(w.last + rest)).min();
         let wait = next.map_or(-1, |t| t.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32);
-        let mut f = [guard.connection_fd().as_raw_fd(), w.waker.0.as_raw_fd()].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
-        unsafe { libc::poll(f.as_mut_ptr(), 2, wait); }
+        // Nobody waits for one that's negative.
+        let mut f = [guard.connection_fd().as_raw_fd(), w.waker.0.as_raw_fd(), watch.as_ref().map_or(-1, |l| l.fd().as_raw_fd())].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+        unsafe { libc::poll(f.as_mut_ptr(), 3, wait); }
         if f[0].revents != 0 { if let Err(x) = guard.read() && !matches!(&x, wayland_client::backend::WaylandError::Io(i) if i.kind() == std::io::ErrorKind::WouldBlock) { return Err(e(&x)); } } else { drop(guard); }
         if f[1].revents != 0 { let mut n = 0u64; unsafe { libc::read(w.waker.0.as_raw_fd(), (&raw mut n).cast(), 8); } if w.coming.is_some() { w.dirty = true; } w.events.push(Event::Wake); }
+        if let Some(l) = watch { if f[2].revents != 0 { l.hear(); } if l.due(Instant::now()) { w.redraw(); } }
     }
     w.leaving.clear();
     w.close_popups(0, false);

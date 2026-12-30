@@ -1,8 +1,16 @@
 //! The numbers of the desktop's design language that this toolkit draws with, and whether the desktop wants motion at all.
+//!
+//! The user can change them for all programs in `~/.config/qingqi/design.conf`, and for one in `~/.config/<its name>/design.conf`.
 
-use std::cell::Cell;
+mod file;
 
-/// Seconds and shares. A program can choose others for itself.
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+
+pub use file::{KEYS, Key, read};
+pub(crate) use file::Watch;
+
+/// Seconds and shares. A program can start from others than these.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Design {
     /// How much further than its radius a corner reaches along each edge, in radii, from 0 to 1. A superellipse then goes over into the edges without a visible seam. At 0 it's a circle's.
@@ -28,9 +36,23 @@ impl Default for Design { fn default() -> Self { Self::AGREED } }
 /// The most time one frame moves things by. After a slow one they go on from where they were seen.
 pub(crate) const STEP: f32 = 0.025;
 
-thread_local! { static MOTION: Cell<bool> = const { Cell::new(true) }; static DESIGN: Cell<Design> = const { Cell::new(Design::AGREED) }; }
-/// What everything is drawn with from now on. For the thread the window is on.
-pub fn set(d: Design) { DESIGN.set(d); }
+thread_local! {
+    static MOTION: Cell<bool> = const { Cell::new(true) };
+    /// What's drawn with, and what of that comes from the program.
+    static DESIGN: Cell<Design> = const { Cell::new(Design::AGREED) }; static BASE: Cell<Design> = const { Cell::new(Design::AGREED) };
+    static FILES: RefCell<Option<file::Files>> = const { RefCell::new(None) };
+}
+/// What everything is drawn with from now on, as far as the user's files say nothing else. For the thread the window is on.
+pub fn set(d: Design) { BASE.set(d); DESIGN.set(FILES.with_borrow(|f| f.as_ref().map_or(d, |f| f.over(d)))); }
+/// Reads the user's files, or reads them again. The window does it when it opens and whenever they change. True if that changes how things look.
+pub(crate) fn load() -> bool {
+    let Some(wrong) = FILES.with_borrow_mut(|f| f.get_or_insert_with(file::Files::new).look()) else { return false };
+    file::tell(&wrong);
+    let old = get();
+    set(BASE.get());
+    get() != old
+}
+fn paths() -> Vec<PathBuf> { FILES.with_borrow_mut(|f| f.get_or_insert_with(file::Files::new).paths()) }
 pub fn get() -> Design { DESIGN.get() }
 /// Whether menus grow and things fade. Without it everything is there, or gone, at once. For the thread the window is on.
 pub fn set_motion(on: bool) { MOTION.set(on); }

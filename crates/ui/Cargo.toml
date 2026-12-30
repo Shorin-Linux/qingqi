@@ -9,6 +9,10 @@ description = "A small Wayland UI toolkit that leans on the system's font librar
 ash = { version = "=0.38.0", default-features = false, features = ["std"] }
 libc = "0.2"
 qingqi-core = { path = "../core" }
+rustix = { version = "1.1.7", features = ["fs"] }
 wayland-backend = { version = "0.3.17", features = ["client_system"] }
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

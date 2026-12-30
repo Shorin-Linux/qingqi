@@ -146,6 +146,8 @@ dependencies = [
  "ash",
  "libc",
  "qingqi-core",
+ "rustix",
+ "tempfile",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
