@@ -13,7 +13,7 @@ pub struct App {
     pub mimes: Vec<String>,
 }
 
-fn parse(id: String, file: PathBuf, lang: &str) -> Option<App> {
+fn parse(id: String, file: PathBuf, tags: &[String]) -> Option<App> {
     let s = std::fs::read_to_string(&file).ok()?;
     let body = s.split_once("[Desktop Entry]")?.1;
     let mut kv = HashMap::new();
@@ -23,8 +23,7 @@ fn parse(id: String, file: PathBuf, lang: &str) -> Option<App> {
     let on = |k: &str| kv.get(k) == Some(&"true");
     if kv.get("Type") != Some(&"Application") || on("Hidden") || !kv.contains_key("Exec") { return None; }
     if kv.get("TryExec").is_some_and(|t| if t.starts_with('/') { !crate::is_executable(Path::new(t)) } else { crate::find_program(t).is_none() }) { return None; }
-    let short = lang.split('_').next().unwrap_or("");
-    let name = kv.get(format!("Name[{lang}]").as_str()).or_else(|| kv.get(format!("Name[{short}]").as_str())).or_else(|| kv.get("Name"))?;
+    let name = tags.iter().flat_map(|l| [l, l.split('_').next().unwrap_or("")]).find_map(|l| kv.get(format!("Name[{l}]").as_str())).or_else(|| kv.get("Name"))?;
     let mimes: Vec<String> = kv.get("MimeType").map(|m| m.split(';').filter(|s| !s.is_empty()).map(str::to_owned).collect()).unwrap_or_default();
     // Hidden from menus, and nothing says it opens files.
     if on("NoDisplay") && mimes.is_empty() { return None; }
@@ -33,8 +32,6 @@ fn parse(id: String, file: PathBuf, lang: &str) -> Option<App> {
 
 /// Every installed app. Reads a few hundred files, so call it off the UI thread.
 pub fn installed() -> Vec<App> {
-    let lang = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty())).unwrap_or_default();
-    let lang = lang.split(['.', '@']).next().unwrap_or("").to_owned();
     let (mut seen, mut out) = (HashSet::new(), Vec::new());
     fn walk(root: &Path, dir: &Path, f: &mut impl FnMut(String, PathBuf)) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -45,7 +42,7 @@ pub fn installed() -> Vec<App> {
     }
     for d in crate::data_dirs() {
         let d = d.join("applications");
-        walk(&d, &d, &mut |id, p| if seen.insert(id.clone()) { out.extend(parse(id, p, &lang)); });
+        walk(&d, &d, &mut |id, p| if seen.insert(id.clone()) { out.extend(parse(id, p, crate::lang::tags())); });
     }
     out.sort_by_key(|a| a.name.to_lowercase());
     out
@@ -86,7 +83,7 @@ pub fn for_mime<'a>(apps: &'a [App], mime: &str) -> Vec<&'a App> {
 /// Starts a program that outlives this one and stays out of its terminal.
 pub fn spawn(cmd: &mut Command) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().map_err(|e| format!("{}：{e}", cmd.get_program().to_string_lossy()))?;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().map_err(|e| crate::lang::about(cmd.get_program().to_string_lossy(), e))?;
     // Collects it when it ends, so no zombie stays behind.
     std::thread::spawn(move || child.wait());
     Ok(())

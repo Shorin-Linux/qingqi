@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use crate::lang::tr;
+
 #[derive(Default)]
 struct Db {
     /// "tar.gz" for "*.tar.gz".
@@ -87,11 +89,10 @@ pub fn of_name(name: &str) -> &'static str {
 /// What the user's language calls a type, like "Markdown 文档".
 pub fn describe(mime: &'static str) -> &'static str {
     static SEEN: OnceLock<std::sync::Mutex<HashMap<&'static str, &'static str>>> = OnceLock::new();
-    if mime == "inode/directory" { return "文件夹"; }
+    if mime == "inode/directory" { return tr("Folder", "文件夹"); }
     SEEN.get_or_init(Default::default).lock().unwrap().entry(mime).or_insert_with(|| {
         let s = crate::data_dirs().iter().find_map(|d| std::fs::read_to_string(d.join("mime").join(format!("{mime}.xml"))).ok()).unwrap_or_default();
-        let lang = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty())).unwrap_or_default();
-        comment(&s, lang.split(['.', '@']).next().unwrap_or("")).map_or(mime, |c| c.leak())
+        crate::lang::tags().iter().find_map(|l| comment(&s, l)).or_else(|| within(&s, "<comment>")).map_or(mime, |c| c.leak())
     })
 }
 
@@ -99,8 +100,9 @@ fn comment(xml: &str, lang: &str) -> Option<String> {
     let (l, r) = lang.split_once('_').unwrap_or((lang, ""));
     let script = match lang { "zh_CN" | "zh_SG" => "zh-Hans", "zh_TW" | "zh_HK" => "zh-Hant", _ => l };
     let tags = [format!("{l}_{r}"), format!("{l}-{r}"), format!("{script}-{r}"), script.to_owned(), l.to_owned()].map(|t| format!("<comment xml:lang=\"{t}\">"));
-    tags.iter().map(String::as_str).chain(["<comment>"]).find_map(|t| xml.split_once(t)?.1.split_once("</comment>")).map(|(c, _)| c.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&"))
+    tags.iter().find_map(|t| within(xml, t))
 }
+fn within(xml: &str, tag: &str) -> Option<String> { xml.split_once(tag)?.1.split_once("</comment>").map(|(c, _)| c.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")) }
 
 /// Icon names to try for a type, best first.
 pub fn icons(mime: &str, executable: bool) -> Vec<String> {
@@ -121,7 +123,8 @@ mod tests {
     #[test]
     fn types_have_names() {
         let x = "<comment>Zip archive</comment><comment xml:lang=\"zh-Hans-CN\">Zip &amp; 归档</comment><comment xml:lang=\"de\">Zip-Archiv</comment>";
-        assert_eq!(["zh_CN", "de_AT", "C"].map(|l| comment(x, l).unwrap()), ["Zip & 归档", "Zip-Archiv", "Zip archive"]);
+        assert_eq!(["zh_CN", "zh", "de_AT", "fr"].map(|l| comment(x, l)), [Some("Zip & 归档".into()), None, Some("Zip-Archiv".into()), None]);
+        assert_eq!(within(x, "<comment>").unwrap(), "Zip archive");
     }
     #[test]
     fn types_have_kin() {

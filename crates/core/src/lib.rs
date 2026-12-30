@@ -3,6 +3,7 @@
 pub mod apps;
 pub mod bus;
 pub mod icons;
+pub mod lang;
 pub mod memory;
 pub mod mime;
 pub mod pictures;
@@ -11,6 +12,8 @@ pub mod shut;
 pub mod theme;
 pub mod watch;
 pub mod xml;
+
+tests_in_chinese!();
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;

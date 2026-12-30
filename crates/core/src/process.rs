@@ -39,7 +39,7 @@ fn lines(mut r: impl Read, line: &impl Fn(&str)) -> String {
 /// `line` for each line it prints. Returns whether it succeeded and the end of what it printed.
 pub fn run(c: &mut Command, input: &str, p: &Progress, tick: impl Fn(u32), line: impl Fn(&str) + Sync) -> io::Result<(bool, String)> {
     die_with_us(c);
-    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| io::Error::new(e.kind(), format!("{}：{e}", c.get_program().to_string_lossy())))?;
+    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| io::Error::new(e.kind(), crate::lang::about(c.get_program().to_string_lossy(), e)))?;
     if let Some(mut i) = child.stdin.take() { i.write_all(input.as_bytes()).ok(); }
     let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     std::thread::scope(|s| {
