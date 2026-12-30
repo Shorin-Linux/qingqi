@@ -45,8 +45,9 @@ thread_local! {
 /// What everything is drawn with from now on, as far as the user's files say nothing else. For the thread the window is on.
 pub fn set(d: Design) { BASE.set(d); DESIGN.set(FILES.with_borrow(|f| f.as_ref().map_or(d, |f| f.over(d)))); }
 /// Reads the user's files, or reads them again. The window does it when it opens and whenever they change. True if that changes how things look.
-pub(crate) fn load() -> bool {
-    let Some(wrong) = FILES.with_borrow_mut(|f| f.get_or_insert_with(file::Files::new).look()) else { return false };
+pub(crate) fn load() -> bool { load_unless(|| false) }
+fn load_unless(came: impl Fn() -> bool) -> bool {
+    let Some(wrong) = FILES.with_borrow_mut(|f| f.get_or_insert_with(file::Files::new).look(came)) else { return false };
     file::tell(&wrong);
     let old = get();
     set(BASE.get());

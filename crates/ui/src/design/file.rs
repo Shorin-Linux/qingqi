@@ -21,7 +21,7 @@ const FILE: &str = "design.conf";
 /// Nobody writes more than this by hand, nor wants to be told of more mistakes.
 const MOST: u64 = 64 << 10;
 const TOLD: usize = 20;
-/// Some programs move a file away before they write the new one.
+/// Some programs move a file away before they write the new one. Nothing takes longer than that to show, however often it changes meanwhile.
 const SETTLE: Duration = Duration::from_millis(100);
 
 /// A key, the least and the most it can be, what it's divided by, and where it goes. One with four numbers has four places.
@@ -101,10 +101,10 @@ pub(super) struct Files { paths: [PathBuf; 2], said: [Said; 2] }
 impl Files {
     pub fn new() -> Self { Self::of([SHARED, qingqi_core::name()].map(|n| qingqi_core::config_dir().join(n).join(FILE))) }
     fn of(paths: [PathBuf; 2]) -> Self { Files { paths, said: Default::default() } }
-    /// Reads them again. Says whether anything is new, and what's wrong with that.
-    pub fn look(&mut self) -> Option<Vec<String>> {
+    /// Reads them again. Says whether anything is new, and what's wrong with that. If something `came` meanwhile, it may have been half of it, and doesn't count.
+    pub fn look(&mut self, came: impl Fn() -> bool) -> Option<Vec<String>> {
         let now = [text(&self.paths[0]), text(&self.paths[1])];
-        if now == self.said { return None; }
+        if came() || now == self.said { return None; }
         let old = std::mem::replace(&mut self.said, now);
         let mut d = Design::default();
         // What was said before isn't said again because of the other one.
@@ -115,16 +115,17 @@ impl Files {
 }
 
 /// Tells when they may have changed.
-pub(crate) struct Watch { fd: OwnedFd, ways: Vec<(i32, PathBuf, OsString)>, due: Option<Instant> }
+pub(crate) struct Watch { fd: OwnedFd, ways: Vec<(i32, PathBuf, OsString)>, due: Option<Instant>, /** Those somebody is writing. */ open: Vec<(i32, OsString)> }
 impl Watch {
-    pub fn new() -> Option<Self> { let mut w = Watch { fd: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?, ways: vec![], due: None }; w.follow(&super::paths()); Some(w) }
+    pub fn new() -> Option<Self> { let mut w = Watch { fd: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?, ways: vec![], due: None, open: vec![] }; w.follow(&super::paths()); Some(w) }
     pub fn fd(&self) -> &OwnedFd { &self.fd }
     /// Watches where they are by now.
     fn follow(&mut self, paths: &[PathBuf]) {
-        let f = WatchFlags::CREATE | WatchFlags::DELETE | WatchFlags::MOVED_FROM | WatchFlags::MOVED_TO | WatchFlags::CLOSE_WRITE | WatchFlags::ATTRIB | WatchFlags::DELETE_SELF | WatchFlags::MOVE_SELF | WatchFlags::ONLYDIR;
+        let f = WatchFlags::CREATE | WatchFlags::DELETE | WatchFlags::MOVED_FROM | WatchFlags::MOVED_TO | WatchFlags::MODIFY | WatchFlags::CLOSE_WRITE | WatchFlags::ATTRIB | WatchFlags::DELETE_SELF | WatchFlags::MOVE_SELF | WatchFlags::ONLYDIR;
         let now: Vec<_> = paths.iter().flat_map(|p| ways(p)).filter_map(|(d, n)| Some((inotify::add_watch(&self.fd, &d, f).ok()?, d, n))).collect();
         // The same folder has the same number as before.
         for (wd, ..) in std::mem::replace(&mut self.ways, now) { if !self.ways.iter().any(|w| w.0 == wd) { inotify::remove_watch(&self.fd, wd).ok(); } }
+        self.open.retain(|o| self.ways.iter().any(|w| (w.0, &w.2) == (o.0, &o.1)));
     }
     /// Takes in what has happened. Most of it is about other files in those folders.
     pub fn hear(&mut self) {
@@ -134,19 +135,29 @@ impl Watch {
         while let Ok(e) = r.next() {
             let n = e.file_name().map(|n| <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(n.to_bytes()));
             // Without a name it's about the folder itself, or there was too much to tell. What happens to its own times and rights changes nothing.
+            use inotify::ReadFlags as R;
+            if let Some(n) = n.filter(|n| self.ways.iter().any(|w| w.0 == e.wd() && w.2 == *n)) {
+                // It's whole once it's closed, and another one in its place is from the start. An empty new one is only about to be written.
+                let begun = e.events().contains(R::MODIFY) || e.events().contains(R::CREATE) && self.ways.iter().any(|w| w.0 == e.wd() && w.2 == n && w.1.join(n).symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0));
+                if begun || e.events().intersects(R::CREATE | R::CLOSE_WRITE | R::MOVED_FROM | R::MOVED_TO | R::DELETE) { self.open.retain(|o| o.0 != e.wd() || o.1 != n); }
+                if begun { self.open.push((e.wd(), n.to_owned())); }
+            } else if e.events().contains(R::QUEUE_OVERFLOW) { self.open.clear(); }
             ours |= match n { Some(n) => self.ways.iter().any(|w| w.0 == e.wd() && w.2 == n), None => e.events().contains(inotify::ReadFlags::QUEUE_OVERFLOW) || !e.events().contains(inotify::ReadFlags::ATTRIB) && self.ways.iter().any(|w| w.0 == e.wd()) };
         }
-        if ours { self.due = Some(Instant::now() + SETTLE); }
+        if ours { self.due.get_or_insert_with(|| Instant::now() + SETTLE); }
     }
-    /// When to read them again.
-    pub fn next(&self) -> Option<Instant> { self.due }
+    /// Whether there's more to hear.
+    fn stirs(&self) -> bool { rustix::io::ioctl_fionread(&self.fd).is_ok_and(|n| n > 0) }
+    /// When to read them again. Not as long as one is being written: it tells when that's done.
+    pub fn next(&self) -> Option<Instant> { self.due.filter(|_| self.open.is_empty()) }
     /// Reads them again once it's time. True if everything has to be drawn anew.
     pub fn due(&mut self, now: Instant) -> bool {
-        if self.due.is_none_or(|t| t > now) { return false; }
+        if self.next().is_none_or(|t| t > now) { return false; }
         self.due = None;
         // Before it's read, so nothing happens in between.
         self.follow(&super::paths());
-        super::load()
+        // What comes while it's read is heard of next, and read then.
+        super::load_unless(|| self.stirs())
     }
 }
 
@@ -201,18 +212,20 @@ mod tests {
         let (all, own) = (dir.path().join("qingqi/design.conf"), dir.path().join("x/design.conf"));
         let mut f = Files::of([all.clone(), own.clone()]);
         let base = Design { smoothing: 0.0, ..Default::default() };
-        assert!(f.look().is_none() && f.over(base) == base);
+        let look = |f: &mut Files| f.look(|| false);
+        assert!(look(&mut f).is_none() && f.over(base) == base);
         for p in [&all, &own] { std::fs::create_dir(p.parent().unwrap()).unwrap(); }
         std::fs::write(&all, "menu-background-opacity = 0.27\nmenu-close-ms = 50\n").unwrap();
-        assert_eq!((f.look(), f.look(), f.over(base)), (Some(vec![]), None, Design { ground: 0.27, close: 0.05, ..base }));
+        assert!(f.look(|| true).is_none());
+        assert_eq!((look(&mut f), look(&mut f), f.over(base)), (Some(vec![]), None, Design { ground: 0.27, close: 0.05, ..base }));
         // Only what's wrong in the one that's new is said. It leaves what everybody has.
         std::fs::write(&own, "menu-background-opacity = 7\nmenu-close-ms = 0\ncorner-smoothing = 1").unwrap();
-        assert_eq!((f.look().unwrap().len(), f.over(base)), (1, Design { ground: 0.27, close: 0.0, smoothing: 1.0, ..base }));
+        assert_eq!((look(&mut f).unwrap().len(), f.over(base)), (1, Design { ground: 0.27, close: 0.0, smoothing: 1.0, ..base }));
         std::fs::write(&all, "x").unwrap();
-        assert_eq!((f.look().unwrap().iter().map(|l| l.contains("qingqi/design.conf:1:")).collect::<Vec<_>>(), f.over(base)), (vec![true], Design { close: 0.0, smoothing: 1.0, ..base }));
+        assert_eq!((look(&mut f).unwrap().iter().map(|l| l.contains("qingqi/design.conf:1:")).collect::<Vec<_>>(), f.over(base)), (vec![true], Design { close: 0.0, smoothing: 1.0, ..base }));
         std::fs::remove_file(&own).unwrap();
         std::fs::remove_file(&all).unwrap();
-        assert_eq!((f.look(), f.over(base)), (Some(vec![]), base));
+        assert_eq!((look(&mut f), f.over(base)), (Some(vec![]), base));
     }
     #[test]
     fn every_way_to_it_is_known() {
@@ -244,7 +257,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().canonicalize().unwrap();
         let p = [d.join("q/f"), d.join("x/f")];
-        let mut w = Watch { fd: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).unwrap(), ways: vec![], due: None };
+        let mut w = Watch { fd: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).unwrap(), ways: vec![], due: None, open: vec![] };
         w.follow(&p);
         let mut heard = |what: &str, f: &dyn Fn()| { f(); w.hear(); let r = w.due.take().is_some(); w.follow(&p); assert!({ w.hear(); w.due.is_none() }, "{what}: once"); r };
         assert!(!heard("another file", &|| std::fs::write(d.join("other"), "").unwrap()));
@@ -262,6 +275,37 @@ mod tests {
         assert!(!heard("where it led before", &|| std::fs::write(d.join("far/a/f"), "2").unwrap()));
         assert!(heard("the other one's folder", &|| std::fs::create_dir(d.join("x")).unwrap()));
         assert!(heard("the other one", &|| std::fs::write(d.join("x/f"), "2").unwrap()));
+    }
+    #[test]
+    fn a_change_shows_soon_but_never_half() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = [dir.path().canonicalize().unwrap().join("f")];
+        let mut w = Watch { fd: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).unwrap(), ways: vec![], due: None, open: vec![] };
+        w.follow(&p);
+        // Written over and over, it's read when it would have been after the first time.
+        std::fs::write(&p[0], "1").unwrap();
+        w.hear();
+        let first = w.next().unwrap();
+        for i in 0..5 { std::thread::sleep(Duration::from_millis(5)); std::fs::write(&p[0], i.to_string()).unwrap(); assert!(w.stirs()); w.hear(); assert_eq!(w.next(), Some(first)); }
+        // While somebody writes nobody reads, and then at once.
+        for new in [false, true] {
+            if new { std::fs::remove_file(&p[0]).unwrap(); }
+            let mut f = std::fs::File::create(&p[0]).unwrap();
+            w.hear();
+            assert!(w.next().is_none(), "{new}");
+            f.write_all(b"half").unwrap();
+            w.hear();
+            assert!(w.next().is_none() && !w.due(first + SETTLE));
+            drop(f);
+            w.hear();
+            assert_eq!(w.next(), Some(first));
+        }
+        // One that's replaced meanwhile is whole.
+        let _f = std::fs::File::create(&p[0]).unwrap();
+        std::fs::write(p[0].with_extension("new"), "2").unwrap();
+        std::fs::rename(p[0].with_extension("new"), &p[0]).unwrap();
+        w.hear();
+        assert_eq!(w.next(), Some(first));
     }
     #[test]
     fn whatever_is_in_its_place_is_survived() {
