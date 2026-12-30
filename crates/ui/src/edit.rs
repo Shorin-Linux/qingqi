@@ -14,6 +14,8 @@ impl TextEdit {
     /// With at most so many characters. What's more than that is left out, however it comes in.
     pub fn upto(most: usize) -> Self { TextEdit { most, ..Default::default() } }
     pub fn secure(mut self) -> Self { self.secret = true; self }
+    /// The same to look at, once nobody types in it any more.
+    pub fn still(&self) -> Self { TextEdit { text: self.text.clone(), secret: self.secret, sel: (self.sel.1, self.sel.1), ..Default::default() } }
     pub fn set_selection(&mut self, a: usize, b: usize) { self.sel = (self.near(a), self.near(b)); }
     pub fn range(&self) -> std::ops::Range<usize> { self.sel.0.min(self.sel.1)..self.sel.0.max(self.sel.1) }
     pub fn selected(&self) -> &str { if self.secret { "" } else { &self.text[self.range()] } }
@@ -104,6 +106,14 @@ impl TextEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn still_to_look_at() {
+        let mut e = TextEdit::new("abc").secure();
+        (e.focused, e.preedit) = (true, "x".into());
+        e.set_selection(0, 2);
+        let s = e.still();
+        assert!(s.text == "abc" && s.secret && !s.focused && s.preedit.is_empty() && s.sel == (2, 2));
+    }
     #[test]
     fn moves_by_what_looks_like_one_character() {
         let mut e = TextEdit::new("a中e\u{301}👩‍🚀");
