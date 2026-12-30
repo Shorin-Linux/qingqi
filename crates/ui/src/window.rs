@@ -109,7 +109,7 @@ struct Buffer { wl: wl_buffer::WlBuffer, fd: OwnedFd, size: (u32, u32), busy: bo
 
 pub struct Window {
     conn: Connection, q: QueueHandle<Window>, globals: GlobalList,
-    surface: wl_surface::WlSurface, view: Option<WpViewport>, top: xdg_toplevel::XdgToplevel, shell: xdg_wm_base::XdgWmBase, xdg: xdg_surface::XdgSurface,
+    comp: wl_compositor::WlCompositor, shm: wl_shm::WlShm, surface: wl_surface::WlSurface, view: Option<WpViewport>, top: xdg_toplevel::XdgToplevel, shell: xdg_wm_base::XdgWmBase, xdg: xdg_surface::XdgSurface,
     frame: frame::Frame, popups: Vec<popup::Open>, /** Parts of the window with surfaces of their own, and how often the compositor closed them. */ parts: Vec<popup::Open>, refused: u8, /** Closed, but still seen for a moment. */ leaving: Vec<popup::Leaving>, /** Something about the popups changed. */ light: bool, /** For blur behind them, once that's wanted, and whether the compositor can do it now. */ effects: Option<(ExtBackgroundEffectManagerV1, wl_compositor::WlCompositor)>, blurs: bool,
     seats: Vec<(u32, wl_seat::WlSeat, Seat)>, active: usize,
     size: (i32, i32), /** The size it has for itself, if only the program changes that. */ fixed: Option<(i32, i32)>, /** All it has had so far. */ past: Vec<(i32, i32)>, /** The compositor has given it another one. */ held: bool, /** Nothing has been shown yet. */ early: bool, scale: u32, configured: bool, /** The compositor waits for a commit. */ acked: bool, dirty: bool, brief: bool, waiting: bool, closed: bool,
@@ -146,19 +146,12 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Window {
     }
 }
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Window { fn event(_: &mut Self, b: &xdg_wm_base::XdgWmBase, e: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let xdg_wm_base::Event::Ping { serial } = e { b.pong(serial); } } }
-impl Dispatch<xdg_surface::XdgSurface, ()> for Window { fn event(s: &mut Self, x: &xdg_surface::XdgSurface, e: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let xdg_surface::Event::Configure { serial } = e { x.ack_configure(serial); s.take_says(); (s.configured, s.acked) = (true, true); s.dirty = true; } } }
+impl Dispatch<xdg_surface::XdgSurface, ()> for Window { fn event(s: &mut Self, x: &xdg_surface::XdgSurface, e: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let xdg_surface::Event::Configure { serial } = e { x.ack_configure(serial); s.take_says(); s.take_size(); (s.configured, s.acked) = (true, true); s.dirty = true; } } }
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
     fn event(s: &mut Self, _: &xdg_toplevel::XdgToplevel, e: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match e {
             xdg_toplevel::Event::Close => s.events.push(Event::Close),
-            xdg_toplevel::Event::Configure { width, height, states } => {
-                s.frame.next.states(&states);
-                // What's above the window is ours too.
-                let height = if height > 0 { (height - s.frame.next_above()).max(1) } else { height };
-                s.held = is_ruled(&states, (width, height), &s.past);
-                // One with a size of its own keeps it otherwise.
-                if let Some(own) = s.fixed && !s.held { s.size = own; } else if width > 0 && height > 0 { s.size = (width, height); }
-            }
+            xdg_toplevel::Event::Configure { width, height, states } => { s.frame.next.states(&states); s.frame.given = Some(frame::Given { size: (width, height), states, above: None }); }
             xdg_toplevel::Event::WmCapabilities { capabilities } => { s.frame.can(&capabilities); s.dirty = true; }
             _ => {}
         }
@@ -167,7 +160,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
 impl Dispatch<ZxdgExportedV2, ()> for Window { fn event(s: &mut Self, _: &ZxdgExportedV2, e: zxdg_exported_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let zxdg_exported_v2::Event::Handle { handle } = e { s.name = Some(handle); } } }
 impl Dispatch<XdgActivationTokenV1, ()> for Window { fn event(s: &mut Self, t: &XdgActivationTokenV1, e: xdg_activation_token_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let xdg_activation_token_v1::Event::Done { token } = e { s.activate(Some(&token)); t.destroy(); } } }
 impl Dispatch<wl_callback::WlCallback, ()> for Window { fn event(s: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if s.is_hidden() { s.events.push(Event::Wake); } s.waiting = false; } }
-impl Dispatch<wl_buffer::WlBuffer, ()> for Window { fn event(s: &mut Self, b: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let Some(x) = s.buffers.iter_mut().find(|x| x.wl == *b) { x.busy = false; } else if let Some(x) = s.popup_buffers().find(|x| x.wl == *b) { x.busy = false; } } }
+impl Dispatch<wl_buffer::WlBuffer, ()> for Window { fn event(s: &mut Self, b: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if s.frame.released(b) {} else if let Some(x) = s.buffers.iter_mut().find(|x| x.wl == *b) { x.busy = false; } else if let Some(x) = s.popup_buffers().find(|x| x.wl == *b) { x.busy = false; } } }
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Window { fn event(s: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) { if let wp_fractional_scale_v1::Event::PreferredScale { scale } = e { s.scale = scale; s.dirty = true; } } }
 
 impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for Window {
@@ -206,7 +199,8 @@ impl Dispatch<wl_pointer::WlPointer, u32> for Window {
         use wl_pointer::Event as E;
         let Some(i) = s.seat(*name) else { return };
         // Places on a popup count from the window's corner too.
-        if let E::Enter { surface, .. } = &e && let Some(r) = s.rim(surface) { s.seats[i].2.rim = Some((r, Cursor::Default)); }
+        // There's no leave from a surface that's gone, so every enter says anew which one it is.
+        if let E::Enter { surface, .. } = &e { let r = s.rim(surface); if r != Some(frame::Rim::Lid) { s.rim_left(); } s.seats[i].2.rim = r.map(|r| (r, Cursor::Default)); }
         if let Some((r, _)) = s.seats[i].2.rim { s.on_rim(i, r, e); return; }
         if let E::Enter { surface, .. } = &e { s.seats[i].2.on = (!(s.popups.is_empty() && s.parts.is_empty()) && *surface != s.surface).then(|| surface.clone()); }
         let from = s.seats[i].2.on.as_ref().map_or((0.0, 0.0), |o| s.origin(o));
@@ -247,6 +241,13 @@ impl Dispatch<wl_pointer::WlPointer, u32> for Window {
 /// By the kernel's number.
 fn named(button: u32) -> Option<Button> { Some(match button { 0x110 => Button::Left, 0x111 => Button::Right, 0x112 => Button::Middle, 0x113 | 0x116 => Button::Back, 0x114 | 0x115 => Button::Forward, _ => return None }) }
 impl Window {
+    /// The size the compositor has given counts now, as who draws the title bar does.
+    fn take_size(&mut self) {
+        let Some((states, (width, height))) = self.frame.take_given() else { return };
+        self.held = is_ruled(&states, (width, height), &self.past);
+        // One with a size of its own keeps it otherwise.
+        if let Some(own) = self.fixed && !self.held { self.size = own; } else if width > 0 && height > 0 { self.size = (width, height); }
+    }
     /// Notes a press of this seat where its pointer is. How many quick ones there have been there.
     fn pressed(&mut self, i: usize, serial: u32, button: Button) -> u32 {
         let t = &mut self.seats[i].2;
@@ -255,6 +256,7 @@ impl Window {
         let ((x, y), (when, at, b, n)) = (t.at, self.click);
         let clicks = if b == button && when.elapsed() < Duration::from_millis(400) && (at.0 - x).abs() < 5.0 && (at.1 - y).abs() < 5.0 { n + 1 } else { 1 };
         self.click = (Instant::now(), (x, y), button, clicks);
+        if clicks == 1 { self.frame.gripped = (0, 0); }
         clicks
     }
     /// What the pointer does on what's around the window. The program only hears of presses, and only while they close a menu.
@@ -524,8 +526,7 @@ impl Window {
         let Some((_, _, t)) = self.seats.get(self.active) else { return };
         if s.version() >= 3 { s.set_actions(DndAction::Copy | DndAction::Move); }
         let Some(d) = &t.device else { return };
-        let Ok(c) = self.globals.bind::<wl_compositor::WlCompositor, _, _>(&self.q, 4..=6, ()) else { return };
-        let icon = c.create_surface(&self.q, ());
+        let icon = self.comp.create_surface(&self.q, ());
         let view = self.globals.bind::<WpViewporter, _, _>(&self.q, 1..=1, ()).ok().map(|v| v.get_viewport(&icon, &self.q, ()));
         // Before the drag takes the pointer away.
         if let Some(c) = &t.shape { c.set_shape(t.enter, Cursor::Grabbing); }
@@ -548,7 +549,7 @@ impl Window {
             if !p.ran_out() { break; }
         }
         let (w, h) = ((r[0] * k).ceil() as u32, (r[1] * k).ceil() as u32);
-        if *old != p.quads && w > 0 && h > 0 && let Some((wl, fd)) = shm(&self.globals, &self.q, (w, h)) {
+        if *old != p.quads && w > 0 && h > 0 && let Some((wl, fd)) = shm(&self.shm, &self.q, (w, h)) {
             paint(&fd, (w, h), p, [0, 0, w as i32, h as i32], None);
             // The place adds up over commits, so only the first one gives it.
             let (x, y) = if old.is_empty() { (r[2].round() as i32, r[3].round() as i32) } else { (0, 0) };
@@ -652,7 +653,7 @@ impl Window {
         let all = [0, 0, size.0 as i32, size.1 as i32];
         self.buffers.retain(|b| b.busy || b.size == size);
         let i = self.buffers.iter().position(|b| !b.busy).or_else(|| {
-            let (wl, fd) = shm(&self.globals, &self.q, size)?;
+            let (wl, fd) = shm(&self.shm, &self.q, size)?;
             self.buffers.push(Buffer { wl, fd, size, busy: false, old: all });
             Some(self.buffers.len() - 1)
         });
@@ -682,9 +683,8 @@ impl Window {
     }
 }
 /// Pixels shared with the compositor.
-fn shm(g: &GlobalList, q: &QueueHandle<Window>, size: (u32, u32)) -> Option<(wl_buffer::WlBuffer, OwnedFd)> {
+fn shm(shm: &wl_shm::WlShm, q: &QueueHandle<Window>, size: (u32, u32)) -> Option<(wl_buffer::WlBuffer, OwnedFd)> {
     let len = size.0 as usize * size.1 as usize * 4;
-    let shm: wl_shm::WlShm = g.bind(q, 1..=1, ()).ok()?;
     // SAFETY: a new file of our own, sized before anything maps it.
     let fd = unsafe { let f = libc::memfd_create(c"window".as_ptr(), libc::MFD_CLOEXEC); if f < 0 { return None; } let f = OwnedFd::from_raw_fd(f); if libc::ftruncate(f.as_raw_fd(), len as i64) != 0 { return None; } f };
     let pool = shm.create_pool(fd.as_fd(), len as i32, q, ());
@@ -756,6 +756,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let (globals, mut queue) = registry_queue_init::<Window>(&conn).map_err(|x| e(&x))?;
     let q = queue.handle();
     let comp: wl_compositor::WlCompositor = globals.bind(&q, 4..=6, ()).map_err(|x| e(&x))?;
+    let shm: wl_shm::WlShm = globals.bind(&q, 1..=1, ()).map_err(|x| e(&x))?;
     let base: xdg_wm_base::XdgWmBase = globals.bind(&q, 1..=5, ()).map_err(|x| e(&x))?;
     let surface = comp.create_surface(&q, ());
     let view = globals.bind::<WpViewporter, _, _>(&q, 1..=1, ()).ok().map(|v| v.get_viewport(&surface, &q, ()));
@@ -777,7 +778,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let waker = Waker(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
     let (sent, inbox) = mpsc::channel();
     let mut w = Window {
-        conn: conn.clone(), q: q.clone(), globals, surface, view, top, shell: base, xdg: xs, frame: frame::Frame::new(asked.is_none(), false, title, min), popups: vec![], parts: vec![], refused: 0, leaving: vec![], light: false, effects: None, blurs: false, seats: vec![], active: 0, size, fixed: (size == min).then_some(size), past: vec![size], held: false, early: true, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
+        conn: conn.clone(), q: q.clone(), globals, comp, shm, surface, view, top, shell: base, xdg: xs, frame: frame::Frame::new(asked.is_none(), false, title, min), popups: vec![], parts: vec![], refused: 0, leaving: vec![], light: false, effects: None, blurs: false, seats: vec![], active: 0, size, fixed: (size == min).then_some(size), past: vec![size], held: false, early: true, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
         gpu: None, coming: None, no_gpu: qingqi_core::without_gpu(), asked: None, cards: (None, None), moved: false, streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], keys: Keys::default(), waker, timer: None, sent, inbox, next: 0,
         click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, name: None, exported: None, ghost: None,
     };

@@ -4,15 +4,16 @@
 //! The shadow is a surface of its own under the window's, so that the window's stays exactly what it is without one: its
 //! places, its popups and its pixels. It's as smooth as anything gets, so a quarter of the pixels are plenty.
 
+use std::os::fd::OwnedFd;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}};
 
 use qingqi_core::theme::{self, Bars};
-use wayland_client::protocol::{wl_compositor::WlCompositor, wl_region::WlRegion, wl_subcompositor::WlSubcompositor, wl_subsurface::WlSubsurface, wl_surface::WlSurface};
+use wayland_client::protocol::{wl_buffer::WlBuffer, wl_region::WlRegion, wl_subcompositor::WlSubcompositor, wl_subsurface::WlSubsurface, wl_surface::WlSurface};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 use wayland_protocols::xdg::{decoration::zv1::client::zxdg_toplevel_decoration_v1::{self, Mode, ZxdgToplevelDecorationV1}, shell::client::xdg_toplevel::ResizeEdge};
 
-use super::{Button, Cursor, Event, Window, paint, shm};
+use super::{Buffer, Button, Cursor, Event, Window, paint, shm};
 use crate::bar::{Bar, Control, Does, does};
 use crate::el::{El, Grip, text};
 use crate::paint::{Painter, Quad};
@@ -32,7 +33,16 @@ pub(crate) const LID: f32 = 40.0;
 const PULL: f32 = 4.0;
 
 /// A surface that goes with the window's.
-struct Extra { surface: WlSurface, sub: WlSubsurface, view: Option<WpViewport> }
+struct Extra { surface: WlSurface, sub: WlSubsurface, view: Option<WpViewport>, /** Pixels the compositor may still read. What's committed here only counts with the window's next commit, so they can't go before it says so, or the surface goes. */ sent: Vec<Buffer> }
+impl Extra {
+    /// Shows these pixels from the window's next commit on.
+    fn send(&mut self, (wl, fd): (WlBuffer, OwnedFd), size: (u32, u32)) {
+        self.surface.attach(Some(&wl), 0, 0);
+        self.surface.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+        self.sent.push(Buffer { wl, fd, size, busy: true, old: [0; 4] });
+    }
+}
+// The surface first: without it nobody reads the pixels any more, and nobody says so.
 impl Drop for Extra { fn drop(&mut self) { if let Some(v) = &self.view { v.destroy(); } self.sub.destroy(); self.surface.destroy(); } }
 
 /// Which of our own surfaces the pointer is on.
@@ -49,8 +59,19 @@ impl Says {
     }
 }
 
+/// What the compositor last gave as the window's size, with all that's ours. How much of that is above the window is only known once it has said everything: it may say who draws the title bar after the size.
+#[derive(Default, Debug)]
+pub(super) struct Given { pub(super) size: (i32, i32), pub(super) states: Vec<u8>, /** What was above the window when it was taken. None if it's new. */ pub(super) above: Option<i32> }
+
+/// Whether this press on the bar is the second of two, by how many quick ones there have been. Only presses on the bar count: one that closed a menu there was meant for that. `last` is the last one's number, and how many there were on the bar until then.
+fn is_second(last: &mut (u32, u32), clicks: u32) -> bool {
+    *last = (clicks, if clicks > 1 && last.0 == clicks - 1 { last.1 + 1 } else { 1 });
+    last.1.is_multiple_of(2)
+}
+
 #[derive(Default)]
 pub(super) struct Frame {
+    pub(super) given: Option<Given>, /** The last quick presses on the bar. */ pub(super) gripped: (u32, u32),
     pub(super) next: Says, now: Says, /** What the compositor can't do, by its numbers. */ cannot: Vec<u32>,
     /// The program has the buttons in its own toolbar.
     pub(super) bars: bool,
@@ -108,8 +129,17 @@ impl Frame {
     /// How high the bar above the window is, if there's one.
     pub(super) fn above(&self) -> i32 { Self::lid_for(&self.now, self.bars) }
     fn lid_for(s: &Says, bars: bool) -> i32 { if s.ours && !s.full && !bars { LID as i32 } else { 0 } }
-    /// How much of the height the compositor gives is above the window from now on.
-    pub(super) fn next_above(&self) -> i32 { Self::lid_for(&self.next, self.bars) }
+    /// The states and the window's own size, if the compositor has given another one or there's another height above the window now.
+    pub(super) fn take_given(&mut self) -> Option<(Vec<u8>, (i32, i32))> {
+        let above = self.above();
+        let g = self.given.as_mut().filter(|g| g.above != Some(above))?;
+        g.above = Some(above);
+        Some((g.states.clone(), (g.size.0, if g.size.1 > 0 { (g.size.1 - above).max(1) } else { g.size.1 })))
+    }
+    /// The compositor doesn't read these pixels any more. False if they're none of these.
+    pub(super) fn released(&mut self, b: &WlBuffer) -> bool {
+        self.shade.iter_mut().map(|s| &mut s.0).chain(self.lid.iter_mut().map(|l| &mut l.0)).any(|e| { let n = e.sent.len(); e.sent.retain(|x| x.wl != *b); e.sent.len() < n })
+    }
     /// Whether something isn't as it was since the last look.
     pub(super) fn learnt(&self) -> bool { self.learnt.as_ref().is_some_and(|l| l.swap(false, Relaxed)) }
 }
@@ -134,7 +164,7 @@ impl Window {
         if on == Grip::No || !self.frame.drawn() { return false; }
         let what = theme::bars();
         let what = match button {
-            Button::Left if clicks.is_multiple_of(2) => does(&what.double, Does::Maximize),
+            Button::Left if is_second(&mut self.frame.gripped, clicks) => does(&what.double, Does::Maximize),
             Button::Left => { self.frame.held = Some((x, y)); return true; }
             Button::Middle => does(&what.middle, Does::Nothing),
             Button::Right => does(&what.right, Does::Menu),
@@ -190,12 +220,12 @@ impl Window {
     fn extra(&self, below: bool) -> Option<Extra> {
         let (g, q) = (&self.globals, &self.q);
         let c = g.bind::<WlSubcompositor, _, _>(q, 1..=1, ()).ok()?;
-        let surface = g.bind::<WlCompositor, _, _>(q, 4..=6, ()).ok()?.create_surface(q, ());
+        let surface = self.comp.create_surface(q, ());
         let sub = c.get_subsurface(&surface, &self.surface, q, ());
         if below { sub.place_below(&self.surface); }
         c.destroy();
         let view = g.bind::<WpViewporter, _, _>(q, 1..=1, ()).ok().map(|v| v.get_viewport(&surface, q, ()));
-        Some(Extra { surface, sub, view })
+        Some(Extra { surface, sub, view, sent: vec![] })
     }
     /// Which corners are the window's own: at the left and the right of the top, then of the bottom.
     pub(super) fn corners(&self) -> Option<[bool; 4]> {
@@ -234,7 +264,7 @@ impl Window {
         // Four points for a pixel, as long as the compositor can stretch it.
         let k = if on.view.is_some() { 4 } else { 1 };
         let size = (((l + w + r + k - 1) / k).max(1) as u32, ((t + h + b + k - 1) / k).max(1) as u32);
-        let Some((wl, fd)) = shm(&self.globals, &self.q, size) else { return false };
+        let Some((wl, fd)) = shm(&self.shm, &self.q, size) else { return false };
         let (frame, apart) = (std::mem::take(&mut p.quads), std::mem::take(&mut p.apart));
         p.start(size.0 as f32, size.1 as f32);
         // Where something is right beside it, it goes on behind that.
@@ -244,22 +274,17 @@ impl Window {
         paint(&fd, size, p, [0, 0, size.0 as i32, size.1 as i32], None);
         (p.quads, p.apart) = (frame, apart);
         on.sub.set_position(-l, -t - above);
-        on.surface.attach(Some(&wl), 0, 0);
-        on.surface.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+        on.send((wl, fd), size);
         if let Some(v) = &on.view { v.set_destination(size.0 as i32 * k, size.1 as i32 * k); }
-        if let Ok(c) = self.globals.bind::<WlCompositor, _, _>(&self.q, 4..=6, ()) {
-            let area: WlRegion = c.create_region(&self.q, ());
-            if want.edges {
-                let [el, er, et, eb] = open.map(|o| if o { EDGE } else { 0 });
-                area.add(l - el, t - et, w + el + er, h + et + eb);
-                area.subtract(l, t, w, h);
-            }
-            on.surface.set_input_region(Some(&area));
-            area.destroy();
+        let area: WlRegion = self.comp.create_region(&self.q, ());
+        if want.edges {
+            let [el, er, et, eb] = open.map(|o| if o { EDGE } else { 0 });
+            area.add(l - el, t - et, w + el + er, h + et + eb);
+            area.subtract(l, t, w, h);
         }
+        on.surface.set_input_region(Some(&area));
+        area.destroy();
         on.surface.commit();
-        // The compositor keeps the pixels for as long as it shows them.
-        wl.destroy();
         *last = Some(want);
         true
     }
@@ -267,12 +292,12 @@ impl Window {
     fn draw_lid(&mut self, p: &mut Painter) -> bool {
         let (k, w) = (self.scale(), self.size.0 as f32);
         // It goes on from the top of the window.
-        let t = theme::load();
-        let ground = p.first().unwrap_or_else(|| t.chrome.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+        let (font, chrome) = theme::last();
+        let ground = p.first().unwrap_or_else(|| chrome.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
         let light = ground[..3].iter().zip([3u32, 6, 1]).map(|(c, n)| *c as u32 * n).sum::<u32>() > 1280;
         let ink = |a: u8| if light { [0, 0, 0, a] } else { [255, 255, 255, a] };
         if self.frame.lid.is_none() { self.frame.lid = self.extra(false).map(|e| (e, vec![], (0, 0))); }
-        let title = text(self.frame.title.clone(), t.font_size, ink(222)).text_center().cut(crate::el::Cut::End);
+        let title = text(self.frame.title.clone(), font, ink(222)).text_center().cut(crate::el::Cut::End);
         let mut tree = self.buttons(&theme::bars()).plain(title, ink(222), ink(24)).fill(ground);
         let size = ((w * k).round().max(1.0) as u32, (LID * k).round() as u32);
         let (frame, apart, epoch) = (std::mem::take(&mut p.quads), std::mem::take(&mut p.apart), p.epoch);
@@ -285,14 +310,12 @@ impl Window {
         if let Some([a, b, ..]) = self.corners() { p.round((size.0 as f32, size.1 as f32), RADIUS * k, [a, b, false, false]); }
         self.frame.tree = Some(tree);
         let mut new = false;
-        if let Some((on, last, was)) = &mut self.frame.lid && (*last != p.quads || *was != size || p.epoch != epoch) && let Some((wl, fd)) = shm(&self.globals, &self.q, size) {
+        if let Some((on, last, was)) = &mut self.frame.lid && (*last != p.quads || *was != size || p.epoch != epoch) && let Some((wl, fd)) = shm(&self.shm, &self.q, size) {
             new = paint(&fd, size, p, [0, 0, size.0 as i32, size.1 as i32], None);
             on.sub.set_position(0, -(LID as i32));
-            on.surface.attach(Some(&wl), 0, 0);
-            on.surface.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+            on.send((wl, fd), size);
             if let Some(v) = &on.view { v.set_destination(self.size.0, LID as i32); }
             on.surface.commit();
-            wl.destroy();
             (*last, *was) = (std::mem::take(&mut p.quads), size);
         }
         (p.quads, p.apart) = (frame, apart);
@@ -334,7 +357,7 @@ impl Window {
                 let Some(tree) = &self.frame.tree else { return };
                 match tree.hit(x, at, &|e| e.action.is_some()).and_then(|e| e.action) {
                     Some(c) => if button == Button::Left { self.control(c); },
-                    None => { let on = tree.grip_at(x, at); self.grip(on, button, x, y, clicks); }
+                    None => { let on = tree.grip_at(x, at, &|_| false); self.grip(on, button, x, y, clicks); }
                 }
             }
         }
@@ -357,6 +380,40 @@ mod tests {
         assert_eq!([at(301.0, 1.0), at(301.0, 100.0), at(-1.0, 100.0), at(5.0, 201.0)], [Some(Right), Some(Right), None, None]);
         // As small as its corners.
         assert_eq!(edge(-1.0, 12.0, (20, 20), [true; 4]), Some(TopLeft));
+    }
+    #[test]
+    fn a_second_press_was_after_one_on_the_bar() {
+        // `clicks` of the presses that came to the bar, after an earlier sequence.
+        let of = |v: &[u32]| { let mut last = (0, 0); v.iter().map(|c| is_second(&mut last, *c)).collect::<Vec<_>>() };
+        assert_eq!(of(&[1, 2, 3, 4]), [false, true, false, true]);
+        // The first one closed a menu.
+        assert_eq!(of(&[2, 3, 4]), [false, true, false]);
+        assert_eq!(of(&[1, 1, 2]), [false, false, true]);
+    }
+    #[test]
+    fn sizes_count_once_all_is_said() {
+        let four = 4u32.to_ne_bytes().to_vec();
+        let given = |f: &mut Frame, h| f.given = Some(Given { size: (300, h), states: four.clone(), above: None });
+        let mut f = Frame::new(false, false, "", (0, 0));
+        // The size first, and only then that it's ours to draw.
+        given(&mut f, 400);
+        f.next.ours = true;
+        f.now = f.next;
+        assert_eq!(f.take_given(), Some((four.clone(), (300, 360))));
+        assert_eq!(f.take_given(), None);
+        // The other way round, and with no size at all.
+        given(&mut f, 0);
+        assert_eq!(f.take_given().unwrap().1, (300, 0));
+        // Another mode without another size: together it's still what was given.
+        given(&mut f, 400);
+        f.take_given();
+        f.now.ours = false;
+        assert_eq!(f.take_given().unwrap().1, (300, 400));
+        // With a toolbar of its own nothing is above.
+        let mut f = Frame::new(true, true, "", (0, 0));
+        f.now = f.next;
+        given(&mut f, 400);
+        assert_eq!(f.take_given().unwrap().1, (300, 400));
     }
     #[test]
     fn what_the_compositor_says() {

@@ -15,8 +15,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use wayland_client::protocol::{wl_callback::WlCallback, wl_compositor::WlCompositor, wl_region::WlRegion, wl_surface::WlSurface};
-use wayland_client::globals::GlobalList;
+use wayland_client::protocol::{wl_callback::WlCallback, wl_compositor::WlCompositor, wl_region::WlRegion, wl_shm::WlShm, wl_surface::WlSurface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::ext::background_effect::v1::client::{ext_background_effect_manager_v1::{self, Capability, ExtBackgroundEffectManagerV1}, ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, wp_fractional_scale_v1::{self, WpFractionalScaleV1}};
@@ -281,7 +280,7 @@ impl Window {
     fn sheet(&self, on: &XdgSurface, how: &XdgPositioner, pressed: bool) -> Option<Sheet> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let (g, q, key) = (&self.globals, &self.q, NEXT.fetch_add(1, Ordering::Relaxed));
-        let surface = g.bind::<WlCompositor, _, _>(q, 4..=6, ()).ok()?.create_surface(q, ());
+        let surface = self.comp.create_surface(q, ());
         let view = g.bind::<WpViewporter, _, _>(q, 1..=1, ()).ok().map(|v| v.get_viewport(&surface, q, ()));
         let xdg = self.shell.get_xdg_surface(&surface, q, key);
         let popup = xdg.get_popup(Some(on), how, q, key);
@@ -383,7 +382,7 @@ impl Window {
         }
         s.still = !moves;
         let k = s.size.0 as f32 / s.points.0;
-        show(&self.globals, &self.q, self.effects.as_ref(), &mut o.sheet, s, p, look.map(|l| moved(l, from, k)), first || std::mem::take(&mut o.acked))?;
+        show((&self.comp, &self.shm), &self.q, self.effects.as_ref(), &mut o.sheet, s, p, look.map(|l| moved(l, from, k)), first || std::mem::take(&mut o.acked))?;
         o.waiting = true;
         // What's to open on it can come now.
         if first { self.light = true; }
@@ -409,7 +408,7 @@ impl Window {
 
     /// The next step of those that close.
     fn draw_leaving(&mut self, p: &mut Painter) {
-        let (g, q, effects) = (&self.globals, &self.q, self.effects.as_ref());
+        let (on, q, effects) = ((&self.comp, &self.shm), &self.q, self.effects.as_ref());
         self.leaving.retain_mut(|l| {
             if l.waiting { return true; }
             // The first step comes with the change itself.
@@ -426,7 +425,7 @@ impl Window {
                 // Its shadow would show through its ground meanwhile, and make it darker.
                 if first { let (w, h) = l.shown.points; thin(&mut l.shown.quads, [w - AROUND * 2.0, h - AROUND * 2.0].map(|v| v * k), 1.0); }
             }
-            show(g, q, effects, &mut l.sheet, &mut l.shown, p, Some(m), first).is_some()
+            show(on, q, effects, &mut l.sheet, &mut l.shown, p, Some(m), first).is_some()
         });
     }
 }
@@ -456,13 +455,13 @@ fn behind(s: &Shown, by: Option<&Moved>) -> Vec<[i32; 4]> {
 
 /// Puts it on the screen. `new` when its place or size may be.
 #[allow(clippy::too_many_arguments)]
-fn show(g: &GlobalList, q: &QueueHandle<Window>, effects: Option<&(ExtBackgroundEffectManagerV1, WlCompositor)>, on: &mut Sheet, s: &mut Shown, p: &mut Painter, by: Option<Moved>, new: bool) -> Option<()> {
+fn show((comp, pool): (&WlCompositor, &WlShm), q: &QueueHandle<Window>, effects: Option<&(ExtBackgroundEffectManagerV1, WlCompositor)>, on: &mut Sheet, s: &mut Shown, p: &mut Painter, by: Option<Moved>, new: bool) -> Option<()> {
     let (size, points) = (s.size, s.points);
     s.buffers.retain(|b| b.busy || b.size == size);
     let all = [0, 0, size.0 as i32, size.1 as i32];
     let n = match s.buffers.iter().position(|b| !b.busy) {
         Some(n) => n,
-        None => { let (wl, fd) = shm(g, q, size)?; s.buffers.push(Buffer { wl, fd, size, busy: false, old: all }); s.buffers.len() - 1 }
+        None => { let (wl, fd) = shm(pool, q, size)?; s.buffers.push(Buffer { wl, fd, size, busy: false, old: all }); s.buffers.len() - 1 }
     };
     let mut swap = |p: &mut Painter| { std::mem::swap(&mut s.quads, &mut p.quads); std::mem::swap(&mut s.apart, &mut p.apart); };
     swap(p);
@@ -474,7 +473,7 @@ fn show(g: &GlobalList, q: &QueueHandle<Window>, effects: Option<&(ExtBackground
         // The menu without its shadow: what the compositor rounds, blurs and keeps on the screen, and what can be pressed.
         let (a, w, h) = (AROUND as i32, (points.0 - AROUND * 2.0) as i32, (points.1 - AROUND * 2.0) as i32);
         on.xdg.set_window_geometry(a, a, w, h);
-        if let Ok(c) = g.bind::<WlCompositor, _, _>(q, 4..=6, ()) { let r: WlRegion = c.create_region(q, ()); if on.pressed { r.add(a, a, w, h); } on.surface.set_input_region(Some(&r)); r.destroy(); }
+        { let r: WlRegion = comp.create_region(q, ()); if on.pressed { r.add(a, a, w, h); } on.surface.set_input_region(Some(&r)); r.destroy(); }
     }
     // What's behind it is blurred where it is in this very frame.
     let area = behind(s, by.as_ref());

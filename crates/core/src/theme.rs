@@ -166,13 +166,19 @@ pub fn refresh_interface() -> bool {
     bars || there && *KNOWN.lock().unwrap() != new
 }
 
+static LAST: Mutex<Option<(f32, Rgba)>> = Mutex::new(None);
+/// The size of the font and the ground of windows, as `load` last found them. Reads nothing after that.
+pub fn last() -> (f32, Rgba) { let l = *LAST.lock().unwrap(); l.unwrap_or_else(|| { let t = load(); (t.font_size, t.chrome) }) }
+
 pub fn load() -> Theme {
     let dir = crate::config_dir().join("gtk-3.0");
     let mut defs = Defs::new();
     read_css(&dir.join("colors.css"), &mut defs, 0);
     read_css(&dir.join("gtk.css"), &mut defs, 0);
     let ini = std::fs::read_to_string(dir.join("settings.ini")).unwrap_or_default();
-    build(&defs, &ini, cached_interface())
+    let t = build(&defs, &ini, cached_interface());
+    *LAST.lock().unwrap() = Some((t.font_size, t.chrome));
+    t
 }
 
 fn build(defs: &Defs, ini: &str, interface: Option<(String, String, bool)>) -> Theme {
@@ -214,6 +220,16 @@ fn build(defs: &Defs, ini: &str, interface: Option<(String, String, bool)>) -> T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whats_known_of_the_look_isnt_read_again() {
+        let t = load();
+        assert_eq!(last(), (t.font_size, t.chrome));
+        *LAST.lock().unwrap() = Some((99.0, t.chrome));
+        assert_eq!(last().0, 99.0);
+        load();
+        assert_eq!(last().0, t.font_size);
+    }
 
     #[test]
     fn settings_are_told_apart() {

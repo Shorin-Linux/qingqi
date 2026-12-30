@@ -147,8 +147,22 @@ mod tests {
             assert_eq!((at("bar-close"), at("bar-maximize")), ([12.0, 11.0, 32.0, 32.0], [w - 44.0, 11.0, 32.0, 32.0]), "{w}");
             // The edges and what's between the buttons are free, and what the toolbar has isn't.
             use crate::el::Grip::*;
-            assert_eq!([(3.0, 20.0), (20.0, 20.0), (w - 6.0, 50.0), (50.0, 10.0), (50.0, 60.0)].map(|(x, y)| e.grip_at(x, y)), [Free, No, Free, No, No]);
+            assert_eq!([(3.0, 20.0), (20.0, 20.0), (w - 6.0, 50.0), (50.0, 10.0), (50.0, 60.0)].map(|(x, y)| e.grip_at(x, y, &|_| false)), [Free, No, Free, No, No]);
         }
+    }
+    #[test]
+    fn controls_over_the_bar_are_controls() {
+        use crate::el::Grip::*;
+        let (bar, mut p) = (Bar::like(":close"), crate::paint::Painter::new("sans-serif"));
+        let sign = || el().size(20.0, 20.0).fill([1; 4]);
+        // A button with a sign in it lies over the bar, but isn't one of its parts.
+        let page = || crate::el::col().w_full().h_full().child(bar.around(el(), [0; 4], [9; 4], |_| 1).h(60.0).pin(Some(0.0), Some(0.0), Some(0.0), None))
+            .child(row().h(60.0).pl(100.0).center_y().child(el().key("tab").size(80.0, 40.0).center().on_press(2).child(sign())));
+        let mut at = |mut e: El<i32>, v: &[(f32, f32)]| { p.begin(400.0, 300.0); e.layout(&mut p, 1.0, [0.0, 0.0, 400.0, 300.0]); v.iter().map(|(x, y)| e.grip_at(*x, *y, &|e| e.action == Some(0))).collect::<Vec<_>>() };
+        assert_eq!(at(page(), &[(110.0, 15.0), (140.0, 30.0), (50.0, 30.0), (375.0, 30.0), (50.0, 100.0)]), [No, No, Free, No, No]);
+        // A dialog as high as the window: what's around it and its ground only cover the bar, and its buttons don't.
+        let over = page().child(crate::el::col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().on_press(0).child(crate::el::col().key("dialog").size(300.0, 300.0).pt(20.0).on_press(0).child(el().key("ok").size(60.0, 20.0).on_press(3).child(sign()))));
+        assert_eq!(at(over, &[(20.0, 30.0), (200.0, 10.0), (55.0, 30.0), (375.0, 30.0)]), [Covered, Covered, No, No]);
     }
     #[test]
     fn signs_are_made_once() {

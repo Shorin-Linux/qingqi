@@ -103,9 +103,13 @@ impl<S> El<S> {
     /// Where there's nothing else on it, the window is moved by it like by a title bar. See `grip_at`.
     pub fn grip(mut self) -> Self { self.grip = true; self }
     /// Whether the window can be moved by this place. Anything that's pressed, written in or has a ground or a name of its own is no free place, even if it does nothing right now.
-    pub fn grip_at(&self, x: f32, y: f32) -> Grip {
+    /// `ground` tells what takes presses only so that nothing below does, such as a dialog or what's around it. Everything else that takes them is a control wherever it is, also if it only lies over the bar.
+    pub fn grip_at(&self, x: f32, y: f32, ground: &impl Fn(&El<S>) -> bool) -> Grip {
         let own = |e: &El<S>| e.action.is_some() || e.field.is_some() || e.pic.is_some() || e.fill[3] > 0 || e.hover.is_some() || !e.key.is_empty();
-        if self.hit(x, y, &|e| e.grip || own(e)).is_some_and(|e| e.grip) { Grip::Free } else if self.hit(x, y, &|e| e.grip).is_some_and(|g| g.hit(x, y, &|e| !e.grip && own(e)).is_none()) { Grip::Covered } else { Grip::No }
+        let takes = |e: &El<S>| e.action.is_some() || e.field.is_some();
+        if self.hit(x, y, &|e| e.grip || own(e)).is_some_and(|e| e.grip) { return Grip::Free; }
+        if self.hit(x, y, &|e| e.grip || takes(e)).is_some_and(|e| !e.grip && !ground(e)) { return Grip::No; }
+        if self.hit(x, y, &|e| e.grip).is_some_and(|g| g.hit(x, y, &|e| !e.grip && own(e)).is_none()) { Grip::Covered } else { Grip::No }
     }
     /// Something that opens over the window and looks like a menu, though it's a part of the window. Where menus are seen through, it is as well, and it opens and closes like one.
     pub fn floats(mut self) -> Self { self.floats = true; self }

@@ -62,7 +62,7 @@ fn bars(&self) -> bool { true }
 let bar = match w.bar() { Some(b) => b.around(bar, ink, hover, Act::Window), None => bar };
 
 // 按下时
-if w.grip(tree.grip_at(x, y), button, x, y, clicks) { return; }
+if w.grip(tree.grip_at(x, y, &|e| e.action == Some(Act::Nothing)), button, x, y, clicks) { return; }
 
 // 按钮的动作
 Act::Window(c) => w.control(c),
