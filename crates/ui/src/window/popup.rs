@@ -437,9 +437,14 @@ type Drawn = ((u32, u32), (f32, f32), f32);
 
 /// The ground of a popup: the first thing on it that's as large as all of it.
 fn ground(v: &[Quad], [w, h]: [f32; 2]) -> Option<usize> { v.iter().position(|q| q.kind == Kind::Rect && q.line == 0.0 && (q.rect[2] - w).abs() < 2.0 && (q.rect[3] - h).abs() < 2.0) }
-/// Leaves only so much of that, and nothing of the shadow under it.
+/// How much of the light that the compositor has along the edge of glass is covered.
+const COVERS: f32 = 0.45;
+/// Leaves only so much of that, and nothing of the shadow under it. The line around it goes too: glass has a light there of its own,
+/// and both together are far brighter than either. What's there instead has the ground's colour, and dims that light.
 fn thin(v: &mut [Quad], size: [f32; 2], left: f32) {
     let Some(i) = ground(v, size) else { return };
+    let (at, own) = (v[i].rect, v[i].color);
+    if let Some(l) = v[i + 1..].iter_mut().find(|q| q.kind == Kind::Rect && q.line > 0.0 && q.rect == at) { l.color = [own[0], own[1], own[2], (own[3] as f32 * COVERS).round() as u8]; }
     v[i].color[3] = (v[i].color[3] as f32 * left).round() as u8;
     if let Some(s) = i.checked_sub(1).map(|i| &mut v[i]).filter(|s| s.kind == Kind::Shadow) { s.uv[0] = 1.0; }
 }
@@ -540,8 +545,8 @@ mod tests {
     fn blur_is_where_the_menu_is() {
         let quad = |kind, line| Quad { rect: [80.0, 80.0, 540.0, 400.0], clip: [0.0, 0.0, 700.0, 560.0], uv: [0.0; 4], color: [9, 9, 9, 240], radius: 32.0, line, kind, apart: 0 };
         let shown = |ground| { let mut quads = vec![quad(Kind::Shadow, 48.0), quad(Kind::Rect, 0.0), quad(Kind::Rect, 2.0), Quad { rect: [92.0, 92.0, 516.0, 64.0], ..quad(Kind::Rect, 0.0) }]; if ground < 1.0 { thin(&mut quads, [540.0, 400.0], ground); } Shown { quads, size: (700, 560), points: (350.0, 280.0), ground, ..Shown::default() } };
-        // Only the ground is thinner, and the shadow knows.
-        assert_eq!((shown(0.5).quads.iter().map(|q| q.color[3]).collect::<Vec<_>>(), shown(0.5).quads[0].uv[0], shown(0.0).quads[1].color[3]), (vec![240, 120, 240, 240], 1.0, 0));
+        // The ground is thinner, the shadow knows, and the line around it only dims the light there.
+        assert_eq!((shown(0.5).quads.iter().map(|q| q.color[3]).collect::<Vec<_>>(), shown(0.5).quads[0].uv[0], shown(0.0).quads[1].color[3]), (vec![240, 120, 108, 240], 1.0, 0));
         let end = |v: &[[i32; 4]]| (v.iter().map(|r| r[0]).min(), v.first().map(|r| r[1]), v.iter().map(|r| r[0] + r[2]).max(), v.last().map(|r| r[1] + r[3]));
         for ground in [0.0, 0.5] { assert_eq!(end(&behind(&shown(ground), None)), (Some(40), Some(40), Some(310), Some(240))); }
         // It gets smaller with it, at the same corner.
