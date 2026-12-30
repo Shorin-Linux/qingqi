@@ -76,9 +76,15 @@ Act::Window(c) => w.control(c),
 用户在窗口里启动别的程序时，用 `w.focus()` 启动，它的窗口才能获得焦点（xdg-activation）：
 
 ```rust
-let focus = w.focus(); // 处理这次点击或按键时取得
-std::thread::spawn(move || focus.open_with(&app, &files)); // 要等合成器答复，不能放在界面线程
+let (focus, busy) = (w.focus(), Busy::new()); // 处理这次点击或按键时取得
+std::thread::spawn(move || { // 要等合成器答复，不能放在界面线程
+    let started = focus.open_with(&app, &files);
+    drop(busy); // 已经启动
+    let result = started.and_then(Started::outcome); // 程序拒绝打开时的错误
+});
 ```
+
+`Busy` 存在时关闭窗口，窗口立即消失，进程最多再留 2 秒，等程序启动完。同一次操作打开多个文件时共用一个 `focus`。
 
 启动命令用 `focus.spawn(&mut cmd, id)`，`id` 是桌面文件名去掉 `.desktop`，不知道时留空。合成器不支持或 0.1 秒内没有答复时，程序照常启动。
 

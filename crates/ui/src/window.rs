@@ -6,10 +6,10 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use qingqi_core::apps::{Focus, own_token};
+use qingqi_core::apps::{Busy, Focus, own_token};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_data_device_manager::DndAction, *};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, event_created_child};
@@ -135,6 +135,8 @@ const LONG_REST: Duration = Duration::from_secs(10);
 const HIDDEN: Duration = Duration::from_millis(500);
 /// So long the compositor may think about a token before a program starts without one.
 const ANSWER: Duration = Duration::from_millis(100);
+/// So long a closed window's program stays for what's still being started.
+const STAY: Duration = Duration::from_secs(2);
 
 macro_rules! quiet { ($($t:ty),* $(,)?) => { $(impl Dispatch<$t, ()> for Window { fn event(_: &mut Self, _: &$t, _: <$t as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} })* } }
 quiet!(ZwpLinuxDmabufV1, ExtBackgroundEffectSurfaceV1, wl_compositor::WlCompositor, wl_surface::WlSurface, wl_region::WlRegion, XdgPositioner, wl_shm::WlShm, wl_shm_pool::WlShmPool, WpViewporter, WpViewport, WpFractionalScaleManagerV1, wl_data_device_manager::WlDataDeviceManager, WpCursorShapeManagerV1, WpCursorShapeDeviceV1, ZwpTextInputManagerV3, ZxdgDecorationManagerV1, ZxdgImporterV2, ZxdgImportedV2, ZxdgExporterV2, XdgActivationV1);
@@ -489,10 +491,8 @@ impl Window {
     pub fn focus(&self) -> Focus {
         let Some(a) = self.activation.clone() else { return Focus::default() };
         let by = self.seats.get(self.active).filter(|s| s.2.pressed != 0).map(|s| (s.1.clone(), s.2.pressed));
-        let (conn, q, surface, silent) = (self.conn.clone(), self.q.clone(), self.surface.clone(), AtomicBool::new(false));
+        let (conn, q, surface) = (self.conn.clone(), self.q.clone(), self.surface.clone());
         Focus::new(move |id| {
-            // One wait is enough for all that's started together.
-            if silent.load(Relaxed) { return None; }
             let (to, answer) = mpsc::channel();
             let t = a.get_activation_token(&q, Some(to));
             if !id.is_empty() { t.set_app_id(id.into()); }
@@ -500,9 +500,9 @@ impl Window {
             t.set_surface(&surface);
             t.commit();
             conn.flush().ok()?;
-            let r = answer.recv_timeout(ANSWER);
-            if r.is_err() { silent.store(true, Relaxed); }
-            r.ok()
+            let r = answer.recv_timeout(ANSWER).ok();
+            if r.is_none() { t.destroy(); conn.flush().ok(); }
+            r
         })
     }
     /// What the window is called. The compositor only hears of another one.
@@ -783,11 +783,11 @@ fn is_ruled(states: &[u8], size: (i32, i32), past: &[(i32, i32)]) -> bool {
     is(1, 2) || is(5, 8) && size.0 > 0 && size.1 > 0 && !past.contains(&size)
 }
 
-/// A title as it can be sent: on one line, and far shorter than the 4 KiB a message can have.
+/// A title as it can be sent: on one line, without what turns the direction of text around, and far shorter than the 4 KiB a message can have.
 fn titled(t: &str) -> String {
     const MOST: usize = 1024;
     let one = |c: char| if c.is_whitespace() { ' ' } else { c };
-    let mut s: String = t.chars().map(one).filter(|c| !c.is_control()).collect();
+    let mut s: String = t.chars().map(one).filter(|c| !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).collect();
     if s.len() > MOST { s.truncate(s.floor_char_boundary(MOST - '…'.len_utf8())); s.push('…'); }
     s
 }
@@ -890,6 +890,19 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     w.close_popups(0, false);
     if let Some(r) = w.coming.take() { r.recv().ok(); }
     w.gpu = None;
+    // Nothing is to be seen any more, but what the user has just started still has to get on its way, and may wait for a token.
+    if Busy::any() {
+        w.surface.attach(None, 0, 0);
+        w.surface.commit();
+        let end = Instant::now() + STAY;
+        while Busy::any() && Instant::now() < end {
+            if queue.dispatch_pending(&mut w).is_err() || conn.flush().is_err() { std::thread::sleep(Duration::from_millis(5)); continue; }
+            let Some(guard) = queue.prepare_read() else { continue };
+            let mut f = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one descriptor that's open for as long as the guard lives.
+            if unsafe { libc::poll(&mut f, 1, 5) } > 0 { guard.read().ok(); }
+        }
+    }
     Ok(())
 }
 
@@ -900,7 +913,7 @@ mod tests {
 
     #[test]
     fn titles_can_be_sent() {
-        assert_eq!((titled("下载"), titled("a\nb\tc\u{7}\u{1b}[0m\0d")), ("下载".into(), "a b c[0md".into()));
+        assert_eq!((titled("下载"), titled("a\u{202e}\n\u{2066}b\tc\u{7}\u{1b}[0m\0d")), ("下载".into(), "a b c[0md".into()));
         let long = titled(&"文".repeat(5000));
         assert!(long.len() <= 1024 && long.len() > 1000 && long.ends_with("文…"));
         assert_eq!(titled(&"x".repeat(1024)).len(), 1024);
