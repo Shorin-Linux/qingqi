@@ -63,6 +63,10 @@ impl Says {
 #[derive(Default, Debug)]
 pub(super) struct Given { pub(super) size: (i32, i32), pub(super) states: Vec<u8>, /** What was above the window when it was taken. None if it's new. */ pub(super) above: Option<i32> }
 
+/// A press on something that's lent to the bar, see `El::lends`. The program hears of it once it's let go where it was.
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+pub(super) enum Lent { #[default] No, /** Nothing has moved yet. */ Held { x: f32, y: f32, clicks: u32 }, /** Let go, and the press is the program's now. */ Back }
+
 /// Whether this press on the bar is the second of two, by how many quick ones there have been. Only presses on the bar count: one that closed a menu there was meant for that. `last` is the last one's number, and how many there were on the bar until then.
 fn is_second(last: &mut (u32, u32), clicks: u32) -> bool {
     *last = (clicks, if clicks > 1 && last.0 == clicks - 1 { last.1 + 1 } else { 1 });
@@ -82,6 +86,8 @@ pub(super) struct Frame {
     place: Option<[i32; 4]>,
     /// A press on a free place, which moves the window once the pointer moves. The place is in points.
     held: Option<(f32, f32)>,
+    /// And if it may be the program's instead.
+    pub(super) lent: Lent,
     /// The desktop has been asked for its settings, and whether they were others.
     learnt: Option<Arc<AtomicBool>>,
 }
@@ -159,9 +165,15 @@ impl Window {
             Control::Maximize => self.top.set_maximized(),
         }
     }
-    /// A press on a free place of the toolbar, as `El::grip_at` says: it moves the window, or does what the desktop has such presses do. False if it's none of ours, and nothing has happened.
+    /// A press on a free place of the toolbar, as `El::grip_at` says: it moves the window, or does what the desktop has such presses do.
+    /// On something lent it moves the window too, but comes once more, as the program's, when it's let go without that. False if it's none of ours, and nothing has happened.
     pub fn grip(&mut self, on: Grip, button: Button, x: f32, y: f32, clicks: u32) -> bool {
         if on == Grip::No || !self.frame.drawn() { return false; }
+        if on == Grip::Lent {
+            if button != Button::Left || self.frame.lent == Lent::Back { return false; }
+            (self.frame.held, self.frame.lent) = (Some((x, y)), Lent::Held { x, y, clicks });
+            return true;
+        }
         let what = theme::bars();
         let what = match button {
             Button::Left if is_second(&mut self.frame.gripped, clicks) => does(&what.double, Does::Maximize),
@@ -183,17 +195,21 @@ impl Window {
     pub(super) fn pull(&mut self, x: f32, y: f32) {
         let Some((from, on)) = self.frame.held else { return };
         if (x - from).hypot(y - on) <= PULL { return; }
-        self.frame.held = None;
+        (self.frame.held, self.frame.lent) = (None, Lent::No);
         if let Some((_, seat, t)) = self.seats.get(self.active) { self.top._move(seat, t.press); }
     }
-    pub(super) fn let_go(&mut self) { self.frame.held = None; }
+    /// A button is up again. What was lent and hasn't moved was meant for the program.
+    pub(super) fn let_go(&mut self, button: Button) {
+        self.frame.held = None;
+        if button == Button::Left && let Lent::Held { x, y, clicks } = self.frame.lent { self.frame.lent = Lent::Back; self.events.push(Event::Down { button, x, y, clicks }); }
+    }
 
     /// All of what the compositor said counts now. True if there's another height above the window.
     pub(super) fn take_says(&mut self) {
         let (old, was) = (self.frame.above(), self.frame.now);
         self.frame.now = self.frame.next;
         if was == self.frame.now { return; }
-        if !self.frame.drawn() { (self.frame.shade, self.frame.held) = (None, None); }
+        if !self.frame.drawn() { (self.frame.shade, self.frame.held) = (None, None); if self.frame.lent != Lent::Back { self.frame.lent = Lent::No; } }
         if self.frame.above() == 0 { (self.frame.lid, self.frame.tree) = (None, None); }
         if self.frame.above() != old {
             // They'd be somewhere else.

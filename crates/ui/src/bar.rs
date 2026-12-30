@@ -165,6 +165,37 @@ mod tests {
         assert_eq!(at(over, &[(20.0, 30.0), (200.0, 10.0), (55.0, 30.0), (375.0, 30.0)]), [Covered, Covered, No, No]);
     }
     #[test]
+    fn what_is_lent_moves_the_window_too() {
+        use crate::{edit::TextEdit, el::{Grip::*, col, field}};
+        let (bar, mut p) = (Bar::like(":close"), crate::paint::Painter::new("sans-serif"));
+        let write = |t: &str, focused| { let mut e = TextEdit::new(t); e.focused = focused; field(&e, "hint", 11.0, [1; 4], [1; 4], [1; 4]).key("field").grow(1.0).on_press(1) };
+        let page = |t: &str, focused: bool, lends: bool| {
+            let path = row().key("path").h(40.0).grow(1.0).px(12.0).gap(8.0).center_y().fill([9; 4]);
+            let path = if lends { path.lends() } else { path }.child(el().size(16.0, 16.0).fill([1; 4])).child(write(t, focused)).child(el().key("find").size(20.0, 20.0).on_press(2));
+            let tab = row().key("tab").size(60.0, 40.0).on_press(3).lends().child(el().key("shut").size(10.0, 10.0).on_press(4));
+            col().w_full().h_full().child(bar.around(row().h(54.0).center_y().child(tab).child(path), [0; 4], [9; 4], |_| 5))
+        };
+        // The padding, the sign, the text, right after it, the free part, the button, the tab and what's in it.
+        let mut at = |mut e: El<i32>| {
+            p.begin(600.0, 300.0);
+            e.layout(&mut p, 1.0, [0.0, 0.0, 600.0, 300.0]);
+            let (f, b) = (e.find(&|e| e.key == "field").unwrap(), e.find(&|e| e.key == "find").unwrap().rect);
+            let (r, end) = (f.rect, f.byte_at(&TextEdit::new("/home/me"), 9999.0));
+            assert!(end == 8 || end == 0);
+            [(64.0, 27.0), (80.0, 27.0), (r[0] + 10.0, 27.0), (r[0] + r[2] - 5.0, 27.0), (b[0] + 5.0, 27.0), (40.0, 27.0), (5.0, 10.0)].map(|(x, y)| e.grip_at(x, y, &|_| false))
+        };
+        assert_eq!(at(page("/home/me", false, true)), [Lent, Lent, No, Lent, No, Lent, No]);
+        // Only what the program lends, and nothing while it's written in.
+        assert_eq!(at(page("/home/me", false, false)), [No, No, No, No, No, Lent, No]);
+        assert_eq!(at(page("/home/me", true, true)), [No, No, No, No, No, Lent, No]);
+        assert_eq!(at(page("", false, true))[2..4], [Lent, Lent]);
+        // One that's longer than its room leaves nothing free.
+        assert_eq!(at(page(&"/home/me".repeat(40), false, true))[2..4], [No, No]);
+        // What's over it takes the press.
+        let over = page("/home/me", false, true).child(col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(0));
+        assert_eq!(at(over)[..4], [No; 4]);
+    }
+    #[test]
     fn signs_are_made_once() {
         assert!(Rc::ptr_eq(&sign(Close, false, 1.3), &sign(Close, true, 1.3)) && !Rc::ptr_eq(&sign(Maximize, false, 1.3), &sign(Maximize, true, 1.3)));
         assert_eq!(sign(Close, false, 1.3).w, 21);

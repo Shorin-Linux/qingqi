@@ -19,9 +19,9 @@ pub struct Text { pub text: String, pub size: f32, pub bold: bool, pub mono: boo
 #[derive(Clone)]
 pub struct Field { pub text: String, hint: String, size: f32, color: Color, dim: Color, select: Color, sel: (usize, usize), pre: std::ops::Range<usize>, pub focused: bool, pub secret: bool, /** Places the caret can be: byte in the drawn text, and points from the left. */ stops: Vec<(usize, f32)>, shift: f32, /** The caret, for the input method. */ pub caret: Rect }
 
-/// Whether a window can be moved by some place in it: not there, only by dragging since something else lies over it, or freely.
+/// Whether a window can be moved by some place in it: not there, only by dragging since something else lies over it, only by dragging since a click there is something else's, or freely.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Grip { No, Covered, Free }
+pub enum Grip { No, Covered, Lent, Free }
 
 /// `S` is what a press does: the program's own command type, so a frame needs no boxed closures.
 #[derive(Clone)]
@@ -33,14 +33,14 @@ pub struct El<S> {
     fill: Color, hover: Option<Color>, press: Option<Color>, border: Option<(Color, f32)>, shadow: f32, radius: f32,
     /// How far it has appeared, up to 1.
     shown: f32,
-    /** Free parts of it move the window. */ grip: bool, /** Lies over the window like a menu. */ floats: bool, /** It's what is left of something that has closed. */ pub(crate) gone: bool,
+    /** Free parts of it move the window. */ grip: bool, /** It can be moved by this too. */ lends: bool, /** Lies over the window like a menu. */ floats: bool, /** It's what is left of something that has closed. */ pub(crate) gone: bool,
     /// How far it's scrolled, if it scrolls.
     pub scroll: Option<f32>, pub content: f32,
     pub rect: Rect,
 }
 
 pub fn el<S>() -> El<S> {
-    El { key: String::new(), label: String::new(), hint: None, action: None, text: None, pic: None, field: None, kids: vec![], row: false, w: None, h: None, full: (false, false), max_h: f32::MAX, grow: 0.0, gap: 0.0, pad: [0.0; 4], center: (false, false), pin: None, fill: [0; 4], hover: None, press: None, border: None, shadow: 0.0, radius: 0.0, shown: 1.0, grip: false, floats: false, gone: false, scroll: None, content: 0.0, rect: [0.0; 4] }
+    El { key: String::new(), label: String::new(), hint: None, action: None, text: None, pic: None, field: None, kids: vec![], row: false, w: None, h: None, full: (false, false), max_h: f32::MAX, grow: 0.0, gap: 0.0, pad: [0.0; 4], center: (false, false), pin: None, fill: [0; 4], hover: None, press: None, border: None, shadow: 0.0, radius: 0.0, shown: 1.0, grip: false, lends: false, floats: false, gone: false, scroll: None, content: 0.0, rect: [0.0; 4] }
 }
 pub fn col<S>() -> El<S> { el() }
 pub fn row<S>() -> El<S> { El { row: true, ..el() } }
@@ -102,12 +102,24 @@ impl<S> El<S> {
     pub fn shown(mut self, v: f32) -> Self { self.shown = v; self }
     /// Where there's nothing else on it, the window is moved by it like by a title bar. See `grip_at`.
     pub fn grip(mut self) -> Self { self.grip = true; self }
+    /// Something in the toolbar that the window can be dragged by as well, though a click on it stays what it is: a tab, or a text field, also with what's around it.
+    /// Text isn't lent with a little around its end, from where it's often selected, nor anything else inside that takes presses, nor a field that's written in.
+    pub fn lends(mut self) -> Self { self.lends = true; self }
+    fn lent_at(&self, x: f32, y: f32) -> bool {
+        let top = |e: &El<S>| e.lends || e.grip || e.action.is_some() || e.field.is_some();
+        let (Some(e), Some(by)) = (self.hit(x, y, &top), self.hit(x, y, &|e| e.lends)) else { return false };
+        // Something over it isn't part of it.
+        if by.hit(x, y, &top).is_none_or(|i| !std::ptr::eq(i, e)) || by.find(&|e| e.field.as_ref().is_some_and(|f| f.focused)).is_some() { return false; }
+        const NEAR: f32 = 8.0;
+        match &e.field { Some(f) => f.text.is_empty() || f.stops.last().is_none_or(|s| x > e.rect[0] - f.shift + s.1 + NEAR), None => e.lends }
+    }
     /// Whether the window can be moved by this place. Anything that's pressed, written in or has a ground or a name of its own is no free place, even if it does nothing right now.
     /// `ground` tells what takes presses only so that nothing below does, such as a dialog or what's around it. Everything else that takes them is a control wherever it is, also if it only lies over the bar.
     pub fn grip_at(&self, x: f32, y: f32, ground: &impl Fn(&El<S>) -> bool) -> Grip {
         let own = |e: &El<S>| e.action.is_some() || e.field.is_some() || e.pic.is_some() || e.fill[3] > 0 || e.hover.is_some() || !e.key.is_empty();
         let takes = |e: &El<S>| e.action.is_some() || e.field.is_some();
         if self.hit(x, y, &|e| e.grip || own(e)).is_some_and(|e| e.grip) { return Grip::Free; }
+        if self.lent_at(x, y) { return Grip::Lent; }
         if self.hit(x, y, &|e| e.grip || takes(e)).is_some_and(|e| !e.grip && !ground(e)) { return Grip::No; }
         if self.hit(x, y, &|e| e.grip).is_some_and(|g| g.hit(x, y, &|e| !e.grip && own(e)).is_none()) { Grip::Covered } else { Grip::No }
     }

@@ -64,6 +64,9 @@ let bar = match w.bar() { Some(b) => b.around(bar, ink, hover, Act::Window), Non
 // 按下时
 if w.grip(tree.grip_at(x, y, &|e| e.action == Some(Act::Nothing)), button, x, y, clicks) { return; }
 
+// 标签页、地址栏这类点击另有用途的地方，加上 `lends()` 后按住拖动也能移动窗口，单击照旧
+let path = path.lends();
+
 // 按钮的动作
 Act::Window(c) => w.control(c),
 ```

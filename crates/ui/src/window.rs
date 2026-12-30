@@ -225,7 +225,7 @@ impl Dispatch<wl_pointer::WlPointer, u32> for Window {
                 if state == WEnum::Value(wl_pointer::ButtonState::Pressed) {
                     let clicks = s.pressed(i, serial, button);
                     s.events.push(Event::Down { button, x, y, clicks });
-                } else { t.serial = serial; s.let_go(); s.events.push(Event::Up { button, x, y }); }
+                } else { t.serial = serial; s.let_go(button); s.events.push(Event::Up { button, x, y }); }
             }
             E::Axis { axis, value, .. } => if axis == WEnum::Value(wl_pointer::Axis::VerticalScroll) { t.axis.1 += value as f32 } else { t.axis.0 += value as f32 },
             E::AxisSource { axis_source } => t.wheel = axis_source == WEnum::Value(wl_pointer::AxisSource::Wheel),
@@ -257,6 +257,7 @@ impl Window {
         let clicks = if b == button && when.elapsed() < Duration::from_millis(400) && (at.0 - x).abs() < 5.0 && (at.1 - y).abs() < 5.0 { n + 1 } else { 1 };
         self.click = (Instant::now(), (x, y), button, clicks);
         if clicks == 1 { self.frame.gripped = (0, 0); }
+        self.frame.lent = frame::Lent::No;
         clicks
     }
     /// What the pointer does on what's around the window. The program only hears of presses, and only while they close a menu.
@@ -272,7 +273,7 @@ impl Window {
             E::Button { serial, button, state, .. } => {
                 let (Some(button), (x, y)) = (named(button), t.at) else { return };
                 let down = state == WEnum::Value(wl_pointer::ButtonState::Pressed);
-                if !down { t.serial = serial; self.let_go(); if !self.popups.is_empty() { self.events.push(Event::Up { button, x, y }); } return; }
+                if !down { t.serial = serial; self.let_go(button); if !self.popups.is_empty() { self.events.push(Event::Up { button, x, y }); } return; }
                 let clicks = self.pressed(i, serial, button);
                 if self.popups.is_empty() { self.rim_pressed(r, button, x, y, clicks); } else { self.events.push(Event::Down { button, x, y, clicks }); }
             }
