@@ -105,7 +105,7 @@ struct Buffer { wl: wl_buffer::WlBuffer, fd: OwnedFd, size: (u32, u32), busy: bo
 pub struct Window {
     conn: Connection, q: QueueHandle<Window>, globals: GlobalList,
     surface: wl_surface::WlSurface, view: Option<WpViewport>, top: xdg_toplevel::XdgToplevel, shell: xdg_wm_base::XdgWmBase, xdg: xdg_surface::XdgSurface,
-    popups: Vec<popup::Open>, /** Closed, but still seen for a moment. */ leaving: Vec<popup::Leaving>, /** Something about the popups changed. */ light: bool, /** For blur behind them, once that's wanted, and whether the compositor can do it now. */ effects: Option<(ExtBackgroundEffectManagerV1, wl_compositor::WlCompositor)>, blurs: bool,
+    popups: Vec<popup::Open>, /** Parts of the window with surfaces of their own, and how often the compositor closed them. */ parts: Vec<popup::Open>, refused: u8, /** Closed, but still seen for a moment. */ leaving: Vec<popup::Leaving>, /** Something about the popups changed. */ light: bool, /** For blur behind them, once that's wanted, and whether the compositor can do it now. */ effects: Option<(ExtBackgroundEffectManagerV1, wl_compositor::WlCompositor)>, blurs: bool,
     seats: Vec<(u32, wl_seat::WlSeat, Seat)>, active: usize,
     size: (i32, i32), /** The size it has for itself, if only the program changes that. */ fixed: Option<(i32, i32)>, /** All it has had so far. */ past: Vec<(i32, i32)>, /** The compositor has given it another one. */ held: bool, /** Nothing has been shown yet. */ early: bool, scale: u32, configured: bool, /** The compositor waits for a commit. */ acked: bool, dirty: bool, brief: bool, waiting: bool, closed: bool,
     buffers: Vec<Buffer>,
@@ -180,7 +180,7 @@ impl Dispatch<wl_pointer::WlPointer, u32> for Window {
         use wl_pointer::Event as E;
         let Some(i) = s.seat(*name) else { return };
         // Places on a popup count from the window's corner too.
-        if let E::Enter { surface, .. } = &e { s.seats[i].2.on = (!s.popups.is_empty() && *surface != s.surface).then(|| surface.clone()); }
+        if let E::Enter { surface, .. } = &e { s.seats[i].2.on = (!(s.popups.is_empty() && s.parts.is_empty()) && *surface != s.surface).then(|| surface.clone()); }
         let from = s.seats[i].2.on.as_ref().map_or((0.0, 0.0), |o| s.origin(o));
         let (cursor, t) = (s.cursor, &mut s.seats[i].2);
         match e {
@@ -513,10 +513,10 @@ impl Window {
 
     fn pixels(&self) -> (u32, u32) { let p = |v: i32| ((v as f32 * self.scale as f32 / 120.0).round() as u32).max(1); (p(self.size.0), p(self.size.1)) }
 
-    fn draw(&mut self, app: &mut impl Program, p: &mut Painter) {
-        let now = Instant::now();
-        self.dirty = false;
+    /// Has the program make its frame, and takes out of it what's to have a surface of its own.
+    fn compose(&mut self, app: &mut impl Program, p: &mut Painter) -> (u32, u32) {
         let (mut size, k) = (self.pixels(), self.scale as f32 / 120.0);
+        p.lifts = self.lifts();
         for _ in 0..8 {
             p.begin(size.0 as f32, size.1 as f32);
             app.draw(p, self, (size.0 as f32, size.1 as f32), k);
@@ -524,6 +524,15 @@ impl Window {
             let old = std::mem::replace(&mut size, self.pixels());
             if !p.ran_out() && old == size { break; }
         }
+        p.lifts = false;
+        let parts = p.take_lifted();
+        if !parts.is_empty() || !self.parts.is_empty() { self.sync_parts(parts, p.epoch); }
+        size
+    }
+    fn draw(&mut self, app: &mut impl Program, p: &mut Painter) {
+        let now = Instant::now();
+        self.dirty = false;
+        let size = self.compose(app, p);
         // Much of what might have changed something didn't. An animation still needs its next frame.
         if !self.dirty && self.coming.is_none() && self.shown.1 == p.epoch && self.shown.2 == size && self.shown.0 == p.quads { if std::mem::take(&mut self.acked) { self.surface.commit(); } return; }
         self.acked = false;
@@ -582,6 +591,7 @@ impl Window {
         // Each is a whole window of pixels, and only the one on screen is needed.
         self.buffers.retain(|b| b.busy);
         self.conn.flush().ok();
+        self.keep_parts(p);
         p.shrink();
         app.idle();
         // SAFETY: only returns unused memory.
@@ -683,7 +693,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let waker = Waker(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
     let (sent, inbox) = mpsc::channel();
     let mut w = Window {
-        conn: conn.clone(), q: q.clone(), globals, surface, view, top, shell: base, xdg: xs, popups: vec![], leaving: vec![], light: false, effects: None, blurs: false, seats: vec![], active: 0, size, fixed: (size == min).then_some(size), past: vec![size], held: false, early: true, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
+        conn: conn.clone(), q: q.clone(), globals, surface, view, top, shell: base, xdg: xs, popups: vec![], parts: vec![], refused: 0, leaving: vec![], light: false, effects: None, blurs: false, seats: vec![], active: 0, size, fixed: (size == min).then_some(size), past: vec![size], held: false, early: true, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
         gpu: None, coming: None, no_gpu: qingqi_core::without_gpu(), streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], keys: Keys::default(), waker, timer: None, sent, inbox, next: 0,
         click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, name: None, exported: None, ghost: None,
     };
@@ -734,6 +744,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
         if let Some(l) = watch { if f[2].revents != 0 { l.hear(); } if l.due(Instant::now()) { w.redraw(); } }
     }
     w.leaving.clear();
+    w.parts.clear();
     w.close_popups(0, false);
     if let Some(r) = w.coming.take() { r.recv().ok(); }
     w.gpu = None;

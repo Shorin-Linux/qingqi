@@ -29,13 +29,14 @@ pub struct El<S> {
     fill: Color, hover: Option<Color>, press: Option<Color>, border: Option<(Color, f32)>, shadow: f32, radius: f32,
     /// How far it has appeared, up to 1.
     shown: f32,
+    /** Lies over the window like a menu. */ floats: bool, /** It's what is left of something that has closed. */ pub(crate) gone: bool,
     /// How far it's scrolled, if it scrolls.
     pub scroll: Option<f32>, pub content: f32,
     pub rect: Rect,
 }
 
 pub fn el<S>() -> El<S> {
-    El { key: String::new(), label: String::new(), hint: None, action: None, text: None, pic: None, field: None, kids: vec![], row: false, w: None, h: None, full: (false, false), max_h: f32::MAX, grow: 0.0, gap: 0.0, pad: [0.0; 4], center: (false, false), pin: None, fill: [0; 4], hover: None, press: None, border: None, shadow: 0.0, radius: 0.0, shown: 1.0, scroll: None, content: 0.0, rect: [0.0; 4] }
+    El { key: String::new(), label: String::new(), hint: None, action: None, text: None, pic: None, field: None, kids: vec![], row: false, w: None, h: None, full: (false, false), max_h: f32::MAX, grow: 0.0, gap: 0.0, pad: [0.0; 4], center: (false, false), pin: None, fill: [0; 4], hover: None, press: None, border: None, shadow: 0.0, radius: 0.0, shown: 1.0, floats: false, gone: false, scroll: None, content: 0.0, rect: [0.0; 4] }
 }
 pub fn col<S>() -> El<S> { el() }
 pub fn row<S>() -> El<S> { El { row: true, ..el() } }
@@ -95,6 +96,8 @@ impl<S> El<S> {
     pub fn shadow(mut self, v: f32) -> Self { self.shadow = v; self }
     /// Below 1 it's fainter. It doesn't move: whole pixels are too coarse for a last slow bit of movement, and something large visibly hops then.
     pub fn shown(mut self, v: f32) -> Self { self.shown = v; self }
+    /// Something that opens over the window and looks like a menu, though it's a part of the window. Where menus are seen through, it is as well, and it opens and closes like one.
+    pub fn floats(mut self) -> Self { self.floats = true; self }
     pub fn radius(mut self, v: f32) -> Self { self.radius = v; self }
     pub fn scroll(mut self, at: f32) -> Self { self.scroll = Some(at); self }
     pub fn bold(mut self) -> Self { if let Some(t) = &mut self.text { t.bold = true; } self }
@@ -210,7 +213,10 @@ impl<S> El<S> {
     }
 
     pub fn paint(&self, p: &mut Painter, k: f32, hot: &str, down: bool) {
-        let r = self.rect.map(|v| (v * k).round());
+        if self.floats && p.lifts { p.lift(k, self.rect, self.action.is_some(), self.shown, &self.key, !self.gone, |p, r| self.paint_at(p, k, r, hot, down)); } else { self.paint_at(p, k, self.rect, hot, down); }
+    }
+    fn paint_at(&self, p: &mut Painter, k: f32, r: Rect, hot: &str, down: bool) {
+        let r = r.map(|v| (v * k).round());
         let (c, from) = (p.clip, p.quads.len());
         // Shadows and pinned children may reach outside, plain content doesn't.
         if self.scroll.is_some() && (r[1] >= c[3] || r[1] + r[3] <= c[1]) { return; }
@@ -243,7 +249,8 @@ impl<S> El<S> {
         if self.scroll.is_some() { p.clip = [c[0].max(r[0]), c[1].max(r[1]), c[2].min(r[0] + r[2]), c[3].min(r[1] + r[3])]; }
         for e in &self.kids { e.paint(p, k, hot, down); }
         p.clip = c;
-        if self.shown < 1.0 {
+        // Of what's lifted only what's written on it comes slowly. The painter sees to that.
+        if self.shown < 1.0 && !(self.floats && p.lifts) {
             for q in &mut p.quads[from..] { q.color[3] = (q.color[3] as f32 * self.shown) as u8; }
         }
     }
@@ -344,6 +351,36 @@ mod tests {
             assert_eq!(rects(&v), rects(&whole));
             assert!(v.iter().zip(&whole).all(|(a, b)| a.1 < b.1));
         }
+    }
+    #[test]
+    fn what_floats_is_lifted_out_of_the_window() {
+        let frame = |lifts: bool, veil: bool, gone: bool| {
+            let mut p = Painter::new("sans-serif");
+            p.begin(300.0, 200.0);
+            p.lifts = lifts;
+            // It reaches beyond the window, and isn't at a whole point.
+            let mut f = col().key("list").floats().pin(Some(200.5), Some(20.0), None, None).size(120.0, 60.0).fill([9, 9, 9, 200]).shadow(24.0).on_press(1).child(text("字", 14.0, [255; 4])).shown(0.5);
+            f.gone = gone;
+            let mut e: El<u8> = col().size(300.0, 200.0).fill([50, 50, 50, 255]).child(f).children(veil.then(|| el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill([0, 0, 0, 90])));
+            e.layout(&mut p, 1.0, [0.0, 0.0, 300.0, 200.0]);
+            e.paint(&mut p, 1.0, "", false);
+            let l = p.take_lifted();
+            (p.quads, l)
+        };
+        let (whole, none) = frame(false, false, false);
+        assert!(none.is_empty() && whole.len() == 4);
+        let (rest, l) = frame(true, false, false);
+        // The window is as if it weren't there. It's on a surface of its own in full, and only the text is still faint.
+        assert_eq!((rest.len(), l.len(), &*l[0].key, l[0].at, l[0].pressed), (1, 1, "list", [200.0, 20.0, 121.0, 60.0], true));
+        assert_eq!(l[0].quads.iter().map(|q| q.color[3]).collect::<Vec<_>>(), [102, 200, 127]);
+        assert_eq!((l[0].quads[1].rect, l[0].quads[1].clip), ([40.0, 40.0, 121.0, 60.0], [0.0, 0.0, 201.0, 140.0]));
+        // Under a dialog's veil it stays where it was, and looks the same as ever.
+        let (back, l) = frame(true, true, false);
+        let was = frame(false, true, false).0;
+        assert!(l.is_empty() && back.len() == was.len() && back.iter().zip(&was).all(|(a, b)| (a.color, a.kind) == (b.color, b.kind) && a.rect.iter().zip(&b.rect).all(|(a, b)| (a - b).abs() <= 1.0) && a.clip[2] <= 300.0));
+        // What has closed isn't there any more. How it goes is up to the surface.
+        let (rest, l) = frame(true, false, true);
+        assert!(rest.len() == 1 && l.is_empty() && frame(false, false, true).0.len() == 4);
     }
     #[test]
     fn long_names_are_cut_where_asked() {

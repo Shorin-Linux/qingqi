@@ -69,6 +69,9 @@ impl Pixels {
     }
 }
 
+/// A part of the frame that's to have a surface of its own: which one it is, where its ground is in points, what it's made of with the surface's corner as the start, and what can be pressed.
+pub(crate) struct Lifted { pub key: String, pub at: [f32; 4], pub quads: Vec<Quad>, pub apart: Vec<Rc<Pixels>>, pub pressed: bool, /** Before which part of the frame it comes, how it was moved, how visible it is, and where it can be seen. */ from: usize, by: (f32, f32), shown: f32, clip: [f32; 4] }
+
 pub(crate) struct Fit { pub text: Box<str>, pub lines: Rc<[Rc<Line>]>, pub used: bool }
 
 pub struct Painter {
@@ -79,6 +82,8 @@ pub struct Painter {
     pub clip: [f32; 4],
     /// This frame's pictures that aren't in an atlas.
     pub apart: Vec<Rc<Pixels>>,
+    /// What floats gets a surface of its own, and what that is in this frame.
+    pub(crate) lifts: bool, lifted: Vec<Lifted>,
     spots: HashMap<(u16, u32, i32, u8), Option<Spot>>,
     lines: HashMap<(Box<str>, Style), (Rc<Line>, bool)>,
     /// Text already cut to its room, by a hash of what it depends on.
@@ -93,7 +98,7 @@ pub struct Painter {
 }
 
 impl Painter {
-    pub fn new(family: &str) -> Self { Painter { quads: vec![], fonts: Fonts::new(family), masks: Atlas::new(512, 1), pictures: Atlas::new(512, 4), clip: [0.0; 4], apart: vec![], spots: HashMap::new(), lines: HashMap::new(), fits: HashMap::new(), epoch: 0, smooth: design::get().smoothing, shown: HashMap::new(), full: None, tight: [0; 2] } }
+    pub fn new(family: &str) -> Self { Painter { quads: vec![], fonts: Fonts::new(family), masks: Atlas::new(512, 1), pictures: Atlas::new(512, 4), clip: [0.0; 4], apart: vec![], lifts: false, lifted: vec![], spots: HashMap::new(), lines: HashMap::new(), fits: HashMap::new(), epoch: 0, smooth: design::get().smoothing, shown: HashMap::new(), full: None, tight: [0; 2] } }
 
     /// Starts a frame, forgetting text the last one didn't show.
     pub fn begin(&mut self, w: f32, h: f32) {
@@ -107,6 +112,7 @@ impl Painter {
     pub fn start(&mut self, w: f32, h: f32) {
         self.quads.clear();
         self.apart.clear();
+        self.lifted.clear();
         self.clip = [0.0, 0.0, w, h];
         for a in [&mut self.masks, &mut self.pictures] { if a.size == 0 { a.resize(512); } }
         match self.full.take() {
@@ -124,6 +130,49 @@ impl Painter {
     }
     /// Whether the atlas ran out, and the frame has to be made again.
     pub fn ran_out(&self) -> bool { self.full.is_some() }
+
+    /// Keeps what `paint` does out of the frame. `there` says whether it's to be seen at all.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lift(&mut self, k: f32, r: [f32; 4], pressed: bool, shown: f32, key: &str, there: bool, paint: impl FnOnce(&mut Self, [f32; 4])) {
+        if !there { return; }
+        const AROUND: f32 = crate::window::AROUND;
+        let (from, clip) = (self.quads.len(), self.clip);
+        let (x, y) = (r[0].floor(), r[1].floor());
+        let at = [x, y, (r[0] + r[2]).ceil() - x, (r[1] + r[3]).ceil() - y];
+        // The window's edge isn't where it ends.
+        let px = |v: f32| (v * k).round();
+        self.clip = [px(x - AROUND), px(y - AROUND), px(x + at[2] + AROUND), px(y + at[3] + AROUND)];
+        // A surface is a whole number of points, and what's blurred behind it too.
+        paint(self, at);
+        self.clip = clip;
+        let by = (px(AROUND) - px(x), px(AROUND) - px(y));
+        let quads = self.quads.drain(from..).map(|mut q| { for i in [0, 2] { q.clip[i] += by.0; q.clip[i + 1] += by.1; } q.rect[0] += by.0; q.rect[1] += by.1; q }).collect();
+        self.lifted.push(Lifted { key: key.to_owned(), at, quads, apart: vec![], pressed, from, by, shown, clip });
+    }
+    /// What was kept out of the frame. If there's something above it in there, it goes back to where it was.
+    pub(crate) fn take_lifted(&mut self) -> Vec<Lifted> {
+        let mut out = vec![];
+        while let Some(mut l) = self.lifted.pop() {
+            let faint = |q: &mut Quad| q.color[3] = (q.color[3] as f32 * l.shown) as u8;
+            let back = |r: [f32; 4]| [r[0] - l.by.0, r[1] - l.by.1];
+            let Some(g) = l.quads.iter().find(|q| q.kind == Kind::Rect).map(|q| { let [x, y] = back(q.rect); [x, y, x + q.rect[2], y + q.rect[3]] }) else { continue };
+            if self.quads[l.from..].iter().any(|q| q.rect[0].max(q.clip[0]) < g[2] && q.rect[1].max(q.clip[1]) < g[3] && (q.rect[0] + q.rect[2]).min(q.clip[2]) > g[0] && (q.rect[1] + q.rect[3]).min(q.clip[3]) > g[1]) {
+                let c = l.clip;
+                self.quads.splice(l.from..l.from, l.quads.iter().map(|q| {
+                    let ([x, y], [cx, cy]) = (back(q.rect), back(q.clip));
+                    let mut q = Quad { rect: [x, y, q.rect[2], q.rect[3]], clip: [cx.max(c[0]), cy.max(c[1]), (q.clip[2] - l.by.0).min(c[2]), (q.clip[3] - l.by.1).min(c[3])], ..*q };
+                    if l.shown < 1.0 { faint(&mut q); }
+                    q
+                }));
+                continue;
+            }
+            if l.shown < 1.0 { l.quads.iter_mut().filter(|q| !matches!(q.kind, Kind::Rect | Kind::Shadow)).for_each(faint); }
+            l.apart = self.apart.iter().filter(|a| l.quads.iter().any(|q| q.kind == Kind::Apart && q.apart == a.id)).cloned().collect();
+            out.push(l);
+        }
+        out.reverse();
+        out
+    }
 
     /// Drops what the old fonts made.
     pub fn forget(&mut self) { self.epoch += 1; self.fits.clear(); self.lines.clear(); self.spots.clear(); }

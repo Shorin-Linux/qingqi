@@ -35,6 +35,10 @@ fn main() {
 
 运行：`cargo run --release --example hello`
 
+## 外观设置
+
+圆角、菜单动画和菜单背景的不透明度写在 `~/.config/qingqi/design.conf`，对所有使用清气的程序生效。可以设置的项见 [data/design.conf](data/design.conf)。
+
 ## 许可证
 
 [MIT](LICENSE)

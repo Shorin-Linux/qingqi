@@ -20,7 +20,7 @@ pub struct Design {
     /// Meanwhile what's written on it goes from this visible to fully visible.
     pub ink: f32, pub ink_from: f32,
     /// One that closes shrinks for this long, to this size, while what's written on it fades away.
-    pub close: f32, pub close_to: f32, /** All of it fades, and not only what's written on it. */ pub close_all: bool,
+    pub close: f32, pub close_to: f32, /** All of it fades, and not only what's written on it. Not where it's seen through. */ pub close_all: bool,
     /// How much of a menu's own ground there is, from 0 to 1, where the compositor blurs what's behind it. Elsewhere it's all there, and what's on it always is.
     pub ground: f32,
     /// The text that explains something the pointer rests on.
@@ -30,7 +30,7 @@ pub struct Design {
 /// room around it, how wide it gets, how far it is from what it's about and from the window's edges, and its shadow.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hint { pub after: f32, pub fade: f32, pub radius: f32, pub text: f32, pub line: f32, pub pad: (f32, f32), pub widest: f32, pub gap: f32, pub edge: f32, pub shadow: f32 }
-impl Design { const AGREED: Self = Design { smoothing: 0.45, open: 0.0, open_from: 0.94, open_ease: [0.22, 1.0, 0.36, 1.0], ink: 0.0, ink_from: 0.4, close: 0.07, close_to: 0.96, close_all: false, ground: 1.0, hint: Hint { after: 0.35, fade: 0.1, radius: 10.0, text: 12.0, line: 18.0, pad: (11.0, 7.0), widest: 300.0, gap: 6.0, edge: 8.0, shadow: 20.0 } }; }
+impl Design { pub const AGREED: Self = Design { smoothing: 0.45, open: 0.0, open_from: 0.94, open_ease: [0.22, 1.0, 0.36, 1.0], ink: 0.0, ink_from: 0.4, close: 0.12, close_to: 0.95, close_all: true, ground: 1.0, hint: Hint { after: 0.35, fade: 0.1, radius: 10.0, text: 12.0, line: 18.0, pad: (11.0, 7.0), widest: 300.0, gap: 6.0, edge: 8.0, shadow: 20.0 } }; }
 impl Default for Design { fn default() -> Self { Self::AGREED } }
 
 /// The most time one frame moves things by. After a slow one they go on from where they were seen.
@@ -83,13 +83,13 @@ mod tests {
     fn grows() -> Design { Design { open: 0.13, ink: 0.08, ..Design::default() } }
     #[test]
     fn menus_are_there_at_once_and_shrink() {
-        assert_eq!((opening(0.0), closing((1.0, 1.0), 0.0), closing((1.0, 1.0), 0.07), closes()), (None, Some((1.0, 1.0)), None, true));
+        assert_eq!((opening(0.0), closing((1.0, 1.0), 0.0), closing((1.0, 1.0), 0.12), closes()), (None, Some((1.0, 1.0)), None, true));
     }
     #[test]
     fn menus_can_grow() {
         set(grows());
         assert_eq!(opening(0.0).map(|m| ((m.0 * 1000.0).round(), m.1)), Some((940.0, 0.4)));
-        assert_eq!((opening(0.08).unwrap().1, opening(0.13), closing((1.0, 1.0), 0.07)), (1.0, None, None));
+        assert_eq!((opening(0.08).unwrap().1, opening(0.13), closing((1.0, 1.0), 0.12)), (1.0, None, None));
         // What browsers give for this curve.
         for (x, y) in [(0.1, 0.3976), (0.25, 0.7750), (0.5, 0.9670), (0.9, 0.9999)] { let v = bezier(Design::default().open_ease, x); assert!((v - y).abs() < 0.02, "{x}: {v}"); }
         let steps: Vec<_> = (0..13).map(|i| opening(i as f32 / 100.0).unwrap().0).collect();
@@ -97,8 +97,8 @@ mod tests {
         // One that's closed while it opens goes on from there.
         let half = opening(0.02).unwrap();
         assert_eq!(closing(half, 0.0), Some(half));
-        let end = closing(half, 0.0699).unwrap();
-        assert!(end.0 < half.0 && end.0 > half.0 * 0.959 && end.1 < 0.01);
+        let end = closing(half, 0.1199).unwrap();
+        assert!(end.0 < half.0 && end.0 > half.0 * 0.949 && end.1 < 0.01);
         set(Design::default());
     }
     #[test]

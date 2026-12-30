@@ -37,7 +37,7 @@ impl<S: Clone> Fade<S> {
     }
     /// How visible what was open still is.
     pub fn left(&self) -> f32 { if !motion() { return 0.0; } self.old.as_ref().map_or(0.0, |(_, t, from)| from * (1.0 - t / OUT).max(0.0).powi(2)) }
-    pub fn old(&self) -> Option<El<S>> { self.old.as_ref().map(|o| o.0.clone().shown(self.left())) }
+    pub fn old(&self) -> Option<El<S>> { self.old.as_ref().map(|o| { let mut e = o.0.clone().shown(self.left()); e.gone = true; e }) }
 }
 
 /// How long a scroll bar stays once nothing keeps it there.

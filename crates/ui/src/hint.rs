@@ -53,13 +53,14 @@ impl Hint {
         let (now, d) = (Instant::now(), design::get().hint);
         // The first frame already shows a little.
         let by = self.last.replace(now).map_or(0.016, |l| (now - l).as_secs_f32().min(STEP)) / d.fade.max(0.001);
-        self.shown = if !motion() { self.up as u8 as f32 } else if self.up { (self.shown + by).min(1.0) } else { (self.shown - by).max(0.0) };
+        // One that's lifted closes like a menu, which isn't done here.
+        self.shown = if !motion() || p.lifts && !self.up { self.up as u8 as f32 } else if self.up { (self.shown + by).min(1.0) } else { (self.shown - by).max(0.0) };
         if self.shown == 0.0 && !self.up { (self.on, self.last) = (None, None); }
         let a = self.on.as_ref()?;
         let most = d.widest.min(size.0 - d.edge * 2.0).max(d.pad.0 * 2.0 + d.text);
         let line = p.line(&a.text, Style { size: (d.text * k * 64.0) as i32, bold: false, mono: false }).width / k;
         let w = (line + d.pad.0 * 2.0).ceil().min(most);
-        let mut e = row().w(w).px(d.pad.0).py(d.pad.1).radius(d.radius).fill(back).border(edge).shadow(d.shadow).shown(self.shown).child(text(&*a.text, d.text, ink).grow(1.0).line(d.line).cut(Cut::Wrap(20)));
+        let mut e = row().w(w).px(d.pad.0).py(d.pad.1).radius(d.radius).fill(back).border(edge).shadow(d.shadow).shown(self.shown).key("hint").floats().child(text(&*a.text, d.text, ink).grow(1.0).line(d.line).cut(Cut::Wrap(20)));
         let h = e.high(p, k, w);
         let [x, y] = place(a, (w, h), size, d.gap, d.edge);
         e.layout(p, k, [x, y, w, h]);
