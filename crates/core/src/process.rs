@@ -156,18 +156,20 @@ mod tests {
 
     #[test]
     fn what_a_killed_one_left_goes() {
-        crate::set_name("prog");
+        // Whatever that is by now: any other test may have been the first to ask.
+        let name = crate::name();
         let d = tempfile::tempdir().unwrap();
         let mine = TempDir::new(d.path()).unwrap();
+        let at = |rest: &str| d.path().join(format!(".{name}{rest}"));
         // No process has a number as high.
-        for n in [".prog-4194305-0", ".prog-4194305-1/in", ".prog-x-1", ".prog", "prog-4194305-0"] { std::fs::create_dir_all(d.path().join(n)).unwrap(); }
-        std::fs::write(d.path().join(".prog-4194305-1/in/file"), "x").unwrap();
-        std::fs::set_permissions(d.path().join(".prog-4194305-1/in"), std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
-        std::os::unix::fs::symlink(d.path().join(".prog-x-1"), d.path().join(".prog-4194305-2")).unwrap();
+        for p in [at("-4194305-0"), at("-4194305-1/in"), at("-x-1"), at(""), d.path().join(format!("{name}-4194305-0"))] { std::fs::create_dir_all(p).unwrap(); }
+        std::fs::write(at("-4194305-1/in/file"), "x").unwrap();
+        std::fs::set_permissions(at("-4194305-1/in"), std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
+        std::os::unix::fs::symlink(at("-x-1"), at("-4194305-2")).unwrap();
         TempDir::sweep(d.path());
         let mut left: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().path()).collect();
         left.sort();
-        let mut want = vec![mine.path().to_owned(), d.path().join(".prog"), d.path().join(".prog-4194305-2"), d.path().join(".prog-x-1"), d.path().join("prog-4194305-0")];
+        let mut want = vec![mine.path().to_owned(), at(""), at("-4194305-2"), at("-x-1"), d.path().join(format!("{name}-4194305-0"))];
         want.sort();
         assert_eq!(left, want);
     }
