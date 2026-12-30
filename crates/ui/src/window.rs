@@ -741,7 +741,10 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
         unsafe { libc::poll(f.as_mut_ptr(), 3, wait); }
         if f[0].revents != 0 { if let Err(x) = guard.read() && !matches!(&x, wayland_client::backend::WaylandError::Io(i) if i.kind() == std::io::ErrorKind::WouldBlock) { return Err(e(&x)); } } else { drop(guard); }
         if f[1].revents != 0 { let mut n = 0u64; unsafe { libc::read(w.waker.0.as_raw_fd(), (&raw mut n).cast(), 8); } if w.coming.is_some() { w.dirty = true; } w.events.push(Event::Wake); }
-        if let Some(l) = watch { if f[2].revents != 0 { l.hear(); } if l.due(Instant::now()) { w.redraw(); } }
+        if let Some(l) = watch {
+            if f[2].revents != 0 { l.hear(); }
+            if l.due(Instant::now()) { w.redraw(); }
+        }
     }
     w.leaving.clear();
     w.parts.clear();
