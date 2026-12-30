@@ -473,7 +473,14 @@ impl Window {
         }
         a.destroy();
     }
-    pub fn set_title(&mut self, t: &str) { self.top.set_title(t.into()); if self.frame.title != t { self.frame.title = t.into(); self.dirty |= self.frame.above() > 0; } }
+    /// What the window is called. The compositor only hears of another one.
+    pub fn set_title(&mut self, t: &str) {
+        let t = titled(t);
+        if self.frame.title == t { return; }
+        self.top.set_title(t.clone());
+        self.frame.title = t;
+        self.dirty |= self.frame.above() > 0;
+    }
     /// Sends `Event::Timer`, sooner if something already asked for that.
     pub fn wake_after(&mut self, d: Duration) { let t = Instant::now() + d; self.timer = Some(self.timer.map_or(t, |o| o.min(t))); }
     pub fn set_cursor(&mut self, c: Cursor) {
@@ -744,6 +751,15 @@ fn is_ruled(states: &[u8], size: (i32, i32), past: &[(i32, i32)]) -> bool {
     is(1, 2) || is(5, 8) && size.0 > 0 && size.1 > 0 && !past.contains(&size)
 }
 
+/// A title as it can be sent: on one line, and far shorter than the 4 KiB a message can have.
+fn titled(t: &str) -> String {
+    const MOST: usize = 1024;
+    let one = |c: char| if c.is_whitespace() { ' ' } else { c };
+    let mut s: String = t.chars().map(one).filter(|c| !c.is_control()).collect();
+    if s.len() > MOST { s.truncate(s.floor_char_boundary(MOST - '…'.len_utf8())); s.push('…'); }
+    s
+}
+
 impl Drop for Buffer { fn drop(&mut self) { self.wl.destroy(); } }
 
 /// Opens the window and runs until it's closed. `parent` is another program's window it belongs to, as
@@ -755,6 +771,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let conn = Connection::connect_to_env().map_err(|x| e(&x))?;
     let (globals, mut queue) = registry_queue_init::<Window>(&conn).map_err(|x| e(&x))?;
     let q = queue.handle();
+    let title = &titled(title);
     let comp: wl_compositor::WlCompositor = globals.bind(&q, 4..=6, ()).map_err(|x| e(&x))?;
     let shm: wl_shm::WlShm = globals.bind(&q, 1..=1, ()).map_err(|x| e(&x))?;
     let base: xdg_wm_base::XdgWmBase = globals.bind(&q, 1..=5, ()).map_err(|x| e(&x))?;
@@ -764,7 +781,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let xs = base.get_xdg_surface(&surface, &q, ());
     let top = xs.get_toplevel(&q, ());
     top.set_app_id(id.into());
-    top.set_title(title.into());
+    top.set_title(title.clone());
     top.set_min_size(min.0, min.1);
     // Compositors let such a window float.
     if size == min { top.set_max_size(min.0, min.1); }
@@ -845,6 +862,13 @@ mod tests {
     use super::*;
     use crate::paint::Kind;
 
+    #[test]
+    fn titles_can_be_sent() {
+        assert_eq!((titled("下载"), titled("a\nb\tc\u{7}\u{1b}[0m\0d")), ("下载".into(), "a b c[0md".into()));
+        let long = titled(&"文".repeat(5000));
+        assert!(long.len() <= 1024 && long.len() > 1000 && long.ends_with("文…"));
+        assert_eq!(titled(&"x".repeat(1024)).len(), 1024);
+    }
     #[test]
     fn who_decides_on_the_size() {
         let s = |v: &[u32], w, h| is_ruled(&v.iter().flat_map(|n| n.to_ne_bytes()).collect::<Vec<_>>(), (w, h), &[(440, 286), (440, 198)]);
