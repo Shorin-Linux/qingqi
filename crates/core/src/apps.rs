@@ -6,6 +6,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock, atomic::{AtomicUsize, Ordering::SeqCst}, mpsc};
 use std::time::Duration;
 
+use crate::{count, trf};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct App {
     pub id: String,
@@ -164,7 +166,7 @@ fn is_there(name: &str) -> bool {
 /// Has a program started over D-Bus show itself or open files. None if it isn't one, or isn't there. Once a call is out it's never made again.
 fn over_bus(app: &App, token: Option<&str>, paths: &[PathBuf]) -> Option<Started> {
     let name = app.takes_over_bus(paths).filter(|n| is_there(n))?;
-    call(request(&name, token, paths))
+    call(request(&name, token, paths), match paths.len() { 0 => trf!("“{}” didn't start", "“{}”没有启动", app.name), n => count!(n, "“{}” didn't open this file", "“{}” didn't open these files", "“{}”没有打开这个文件", app.name) })
 }
 /// As the desktop entry specification says.
 fn request(name: &str, token: Option<&str>, paths: &[PathBuf]) -> Command {
@@ -175,19 +177,20 @@ fn request(name: &str, token: Option<&str>, paths: &[PathBuf]) -> Command {
     match token { Some(t) => c.args(["2", "activation-token", "s", t, "desktop-startup-id", "s", t]), None => c.arg("0") };
     c
 }
-/// Makes a call. It's a process of its own that waits for the answer, as the bus forgets a call for a program it's still starting when the caller goes. None if it can't be made.
-fn call(mut c: Command) -> Option<Started> {
+/// Makes a call. It's a process of its own that waits for the answer, as the bus forgets a call for a program it's still starting when the caller goes. None if it can't be made. If it's refused, `no` is what the user is told: what the bus says is meant for programs.
+fn call(mut c: Command, no: String) -> Option<Started> {
     use std::os::unix::process::CommandExt;
     let child = c.stdout(Stdio::null()).stderr(Stdio::piped()).process_group(0).spawn().ok()?;
     let (to, end) = mpsc::channel();
     std::thread::spawn(move || {
         let Ok(o) = child.wait_with_output() else { return };
-        let s = String::from_utf8_lossy(&o.stderr);
-        let s = s.trim();
-        to.send(if o.status.success() { Ok(()) } else { Err(s.strip_prefix("Call failed: ").unwrap_or(s).to_owned()) }).ok();
+        to.send(if o.status.success() || left(&String::from_utf8_lossy(&o.stderr)) { Ok(()) } else { Err(no) }).ok();
     });
     Some(Started(Some(end)))
 }
+
+/// Whether the program was gone before it answered. It may well have done what it was asked, and it isn't a refusal. In the words of dbus-daemon and dbus-broker.
+fn left(says: &str) -> bool { ["Message recipient disconnected from message bus without replying", "Remote peer disconnected"].contains(&says.trim().trim_start_matches("Call failed: ")) }
 
 fn launch(cmd: &mut Command, token: Option<&str>) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
@@ -267,6 +270,7 @@ mod tests {
         assert_eq!([&["/a"][..], &["/a", "/run/user/1000/gvfs/smb-share:server=h,share=s/a"]].map(|v| usual.takes_over_bus(&v.iter().map(PathBuf::from).collect::<Vec<_>>()).is_some()), [true, false]);
         let args = |c: Command| c.get_args().skip(3).map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert_eq!(args(request("org.x.My-App", Some("t 1"), &["/a b".into(), "/c".into()])), ["org.x.My-App", "/org/x/My_App", "org.freedesktop.Application", "Open", "asa{sv}", "2", "file:///a%20b", "file:///c", "2", "activation-token", "s", "t 1", "desktop-startup-id", "s", "t 1"]);
+        assert!(left("Call failed: Message recipient disconnected from message bus without replying\n") && left("Call failed: Remote peer disconnected\n") && !left("Call failed: The disk was disconnected\n") && !left(""));
         assert_eq!(args(request("org.x.A", None, &[]))[3..], ["Activate", "a{sv}", "0"]);
     }
 }

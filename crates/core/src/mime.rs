@@ -86,6 +86,44 @@ pub fn of_name(name: &str) -> &'static str {
     UNKNOWN
 }
 
+/// The system's patterns for names as they are now. `of_name` knows those from when the program started.
+pub struct Names(Vec<Pattern>);
+struct Pattern { mime: String, glob: String, exact: bool }
+
+impl Names {
+    pub fn read() -> Self { Self::of(crate::data_dirs().iter().filter_map(|d| std::fs::read_to_string(d.join("mime/globs2")).ok())) }
+    fn of(files: impl Iterator<Item = String>) -> Self {
+        let mut v = vec![];
+        for s in files {
+            for l in s.lines().filter(|l| !l.starts_with('#')) {
+                let mut p = l.splitn(4, ':').skip(1);
+                let (Some(mime), Some(glob), flags) = (p.next(), p.next(), p.next()) else { continue };
+                // This one takes back what others say, so that nothing is sure.
+                if glob == "__NOGLOBS__" { return Names(vec![]); }
+                v.push(Pattern { mime: mime.into(), glob: glob.to_ascii_lowercase(), exact: flags.is_none_or(str::is_empty) && !glob.strip_prefix('*').unwrap_or(glob).contains(['*', '?', '[']) });
+            }
+        }
+        Names(v)
+    }
+    /// The type of a file with something in it, if its name leaves no choice. Otherwise the system looks inside. Rather none than a wrong one: any other pattern that might fit is a doubt.
+    pub fn only(&self, name: &str) -> Option<&str> {
+        let name = name.to_ascii_lowercase();
+        let fits = || self.0.iter().filter(|p| like(p.glob.as_bytes(), name.as_bytes()));
+        let sure = fits().find(|p| p.exact && p.glob.strip_prefix('*').is_none_or(|end| end.len() < name.len()))?;
+        fits().all(|p| p.exact && p.mime == sure.mime).then_some(&sure.mime)
+    }
+}
+/// Whether a name fits, with any letter where a pattern has a choice of them.
+fn like(glob: &[u8], name: &[u8]) -> bool {
+    match glob {
+        [] => name.is_empty(),
+        [b'*', rest @ ..] if !rest.contains(&b'*') && !rest.contains(&b'[') => name.len() >= rest.len() && like(rest, &name[name.len() - rest.len()..]),
+        [b'*', rest @ ..] => (0..=name.len()).any(|i| like(rest, &name[i..])),
+        [b'[', rest @ ..] => !name.is_empty() && rest.iter().position(|c| *c == b']').is_some_and(|e| like(&rest[e + 1..], &name[1..])),
+        [c, rest @ ..] => name.first().is_some_and(|n| *c == b'?' || c == n) && like(rest, &name[1..]),
+    }
+}
+
 /// What the user's language calls a type, like "Markdown 文档".
 pub fn describe(mime: &'static str) -> &'static str {
     static SEEN: OnceLock<std::sync::Mutex<HashMap<&'static str, &'static str>>> = OnceLock::new();
@@ -132,6 +170,28 @@ mod tests {
         let is = |m, w| related(&k, m, w, 0);
         assert!(is("image/png", "image/*") && is("image/jpeg", "image/jpg") && is("image/svg+xml", "text/plain") && is("text/x-c", "text/plain") && is("a/b", UNKNOWN));
         assert!(!is("image/png", "image/jpeg") && !is("imagex/png", "image/*") && !is("inode/directory", UNKNOWN) && !is("a/loop", "b/c"));
+    }
+    #[test]
+    fn some_names_leave_no_choice() {
+        let n = Names::of([String::from("# c\n50:text/csv:*.csv\n50:a/gz:*.gz\n50:a/tgz:*.tar.gz\n50:a/c:*.c\n50:a/cpp:*.C:cs\n50:a/big:*.BIG:cs\n50:a/man:*.[1-9]\n50:a/read:readme*\n50:a/make:makefile\n50:a/core:core\n50:a/core:core:cs\n50:a/ts:*.ts\n"), "50:b/ts:*.ts\n50:text/csv:*.csv\n".into()].into_iter());
+        assert_eq!(["a.csv", "A.B.CSV", "a.gz", "Makefile"].map(|s| n.only(s)), ["text/csv", "text/csv", "a/gz", "a/make"].map(Some));
+        assert_eq!(["a.tar.gz", "a.c", "a.C", "a.BIG", "a.big", "a.1", "a.z", "README", "readme.csv", "a.ts", ".csv", "csv", "a.nosuch", "CORE", ""].map(|s| n.only(s)), [None; 15]);
+        assert_eq!(Names::of([String::from("50:a/b:*.b\n0:a/b:__NOGLOBS__\n")].into_iter()).only("a.b"), None);
+    }
+    /// Files with every ending there is, and a picture inside, by the system's own judgement.
+    #[test]
+    fn the_system_says_the_same() {
+        let (d, names) = (tempfile::tempdir().unwrap(), Names::read());
+        let mut all: Vec<String> = names.0.iter().flat_map(|p| { let s = p.glob.replace(['*', '?'], "x").replace("[0-9]", "7").replace("[1-9]", "1").replace("[1-9j]", "j").replace('/', ""); [s.to_uppercase(), format!("a.{s}"), s] }).collect();
+        all.sort();
+        all.dedup();
+        for n in &all { std::fs::write(d.path().join(n), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap(); }
+        let o = std::process::Command::new("gio").args(["info", "-a", "standard::content-type"]).args(&all).current_dir(d.path()).env("LC_ALL", "C").output().unwrap();
+        let said = String::from_utf8(o.stdout).unwrap();
+        let types: Vec<_> = said.lines().filter_map(|l| l.trim().strip_prefix("standard::content-type: ")).collect();
+        assert_eq!(types.len(), all.len());
+        let (sure, wrong) = all.iter().zip(types).filter_map(|(n, t)| Some((n, names.only(n)?, t))).fold((0, vec![]), |(k, mut v), x| { if x.1 != x.2 { v.push(x); } (k + 1, v) });
+        assert!(wrong.is_empty() && sure > all.len() / 2, "{sure} of {}, {wrong:?}", all.len());
     }
     #[test]
     fn longest_suffix_wins() {
