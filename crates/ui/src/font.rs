@@ -62,6 +62,20 @@ const LIGHT: i32 = 1 << 16;
 const OUTLINE: c_uint = u32::from_be_bytes(*b"outl");
 const COLOR: i32 = 1 << 20;
 
+#[repr(C)]
+struct Feature { tag: c_uint, value: c_uint, start: c_uint, end: c_uint }
+/// Has the digits in this part of the text be as wide as each other. Only them: some fonts spread dashes along with them.
+fn digits(text: &str, from: usize, to: usize) -> Vec<Feature> {
+    let mut v: Vec<Feature> = vec![];
+    for (i, _) in text.as_bytes()[from..to].iter().enumerate().filter(|b| b.1.is_ascii_digit()) {
+        let at = (from + i) as c_uint;
+        match v.last_mut() { Some(f) if f.end == at => f.end += 1, _ => v.push(Feature { tag: u32::from_be_bytes(*b"tnum"), value: 1, start: at, end: at + 1 }) }
+    }
+    v
+}
+/// What's as wide as it's high.
+fn is_square(c: char) -> bool { matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{ac00}'..='\u{d7a3}' | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ff60}' | '\u{ffe0}'..='\u{ffe6}' | '\u{20000}'..='\u{3ffff}') }
+
 struct Face { ft: *mut FaceRec, hb: P, file: CString, index: c_int, /** How the user wants it fitted to pixels. */ hint: i32, /** The size set now, in 26.6 pixels. */ size: i32, /** Bitmap fonts are scaled by this. */ scale: f32 }
 
 /// A run's glyph: which face, which glyph, and where from the run's start.
@@ -75,7 +89,7 @@ pub struct Drawn { pub w: u32, pub h: u32, pub left: i32, pub top: i32, pub colo
 pub struct Style { /** 26.6 pixels. */ pub size: i32, pub bold: bool, /** In the user's fixed-width font, which has no bold here. */ pub mono: bool }
 impl Style { fn face(self) -> usize { if self.mono { 2 } else { self.bold as usize } } }
 
-pub struct Fonts { lib: P, buffer: P, family: CString, faces: Vec<Face>, /** Plain, bold and fixed-width, by `Style::face`. */ main: [Option<u16>; 3], /** Which face has a character the main one lacks. */ other: HashMap<(char, usize), u16> }
+pub struct Fonts { lib: P, buffer: P, family: CString, faces: Vec<Face>, /** Plain, bold and fixed-width, by `Style::face`. */ main: [Option<u16>; 3], /** Which face has a character the main one lacks. */ other: HashMap<(char, usize), u16>, /** Every glyph begins on a whole pixel, so that one letter looks the same wherever it is, and digits are all as wide as each other. For text that's small. It's set before anything is written. */ pub whole: bool, /** Chinese in fixed-width text is as close together as anywhere else, rather than two letters wide. Set before anything is written too. */ pub close: bool }
 
 /// Reads the font settings, which takes a while and can happen beside other work.
 pub fn prepare() { unsafe { FcInit(); } }
@@ -84,7 +98,7 @@ impl Fonts {
     pub fn new(family: &str) -> Self {
         let mut lib = null_mut();
         // SAFETY: plain constructors; the results live as long as the program.
-        unsafe { assert_eq!(FT_Init_FreeType(&mut lib), 0); Fonts { lib, buffer: hb_buffer_create(), family: CString::new(family).unwrap_or_default(), faces: vec![], main: [None; 3], other: HashMap::new() } }
+        unsafe { assert_eq!(FT_Init_FreeType(&mut lib), 0); Fonts { lib, buffer: hb_buffer_create(), family: CString::new(family).unwrap_or_default(), faces: vec![], main: [None; 3], other: HashMap::new(), whole: false, close: false } }
     }
 
     fn find(&mut self, kind: usize, c: Option<char>) -> Option<u16> {
@@ -130,8 +144,10 @@ impl Fonts {
     fn has(&self, f: u16, c: char) -> bool { unsafe { FT_Get_Char_Index(self.faces[f as usize].ft, c as _) != 0 } }
 
     fn face_of(&mut self, c: char, kind: usize, last: u16) -> u16 {
+        let kind = if self.close && kind == 2 && is_square(c) { 0 } else { kind };
         let Some(main) = self.main(kind) else { return 0 };
         // Marks, joiners and spaces stay with what they follow.
+        if c == ' ' && self.close && kind == 2 { return main; }
         if c == ' ' || c == '\u{200d}' || ('\u{fe00}'..='\u{fe0f}').contains(&c) { return last; }
         if self.has(main, c) { return main; }
         if self.has(last, c) { return last; }
@@ -187,14 +203,16 @@ impl Fonts {
             hb_buffer_clear_contents(self.buffer);
             hb_buffer_add_utf8(self.buffer, text.as_ptr().cast(), text.len() as c_int, from as c_uint, (to - from) as c_int);
             hb_buffer_guess_segment_properties(self.buffer);
-            hb_shape(f.hb, self.buffer, null_mut(), 0);
+            let even = if self.whole { digits(text, from, to) } else { vec![] };
+            hb_shape(f.hb, self.buffer, even.as_ptr().cast_mut().cast(), even.len() as c_uint);
             let mut n = 0;
             let (i, p) = (hb_buffer_get_glyph_infos(self.buffer, &mut n), hb_buffer_get_glyph_positions(self.buffer, &mut n));
             if n == 0 { return x; }
             let k = f.scale / 64.0;
             for (i, p) in std::slice::from_raw_parts(i, n as usize).iter().zip(std::slice::from_raw_parts(p, n as usize)) {
                 out.push(Glyph { face, id: i.glyph, x: x + p.x as f32 * k, y: -p.y as f32 * k, at: i.cluster });
-                x += p.advance as f32 * k;
+                let on = p.advance as f32 * k;
+                x += if self.whole { on.round() } else { on };
             }
         }
         x
@@ -220,5 +238,32 @@ impl Fonts {
             if data.is_empty() { return None; }
             Some(Drawn { w: b.width, h: b.rows, left: g.left, top: g.top, color, scale: f.scale, data })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn shape(f: &mut Fonts, s: &str, mono: bool) -> (Vec<Glyph>, f32) { let mut v = vec![]; let w = f.shape(s, Style { size: 13 * 64 + 7, bold: false, mono }, &mut v); (v, w) }
+    #[test]
+    fn letters_begin_on_whole_pixels_when_asked_to() {
+        let mut f = Fonts::new("sans-serif");
+        f.whole = true;
+        let (v, w) = shape(&mut f, "1.4k/131.1k(1.1%) 中文", false);
+        assert!(w > 0.0 && w.fract() == 0.0 && v.iter().all(|g| g.x.fract() == 0.0));
+        assert_eq!(shape(&mut f, "111", false).1, shape(&mut f, "808", false).1);
+    }
+    #[test]
+    fn only_digits_are_made_even() {
+        let v = digits("a-12-3中45", 0, 11);
+        assert_eq!(v.iter().map(|f| (f.start, f.end)).collect::<Vec<_>>(), [(2, 4), (5, 6), (9, 11)]);
+    }
+    #[test]
+    fn chinese_is_as_close_in_fixed_width_text() {
+        let mut f = Fonts::new("sans-serif");
+        f.close = true;
+        assert_eq!(shape(&mut f, "中文", true).1, shape(&mut f, "中文", false).1);
+        let one = shape(&mut f, "a", true).1;
+        assert_eq!(shape(&mut f, "中 a", true).1, shape(&mut f, "中", true).1 + one * 2.0);
     }
 }

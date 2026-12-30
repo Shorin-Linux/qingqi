@@ -259,7 +259,7 @@ impl Painter {
     pub fn text(&mut self, l: &Line, s: Style, x: f32, y: f32, color: [u8; 4]) {
         let y = y.round();
         for g in &l.glyphs {
-            let gx = x + g.x;
+            let gx = if self.fonts.whole { (x + g.x).round() } else { x + g.x };
             if gx > self.clip[2] { break; }
             // Four places within a pixel keep the spacing even.
             let part = ((gx - gx.floor()) * 4.0) as u8;
