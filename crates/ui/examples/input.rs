@@ -7,6 +7,7 @@ impl Program for T {
         if !matches!(e, Event::Motion(..) | Event::DragOver(..)) { println!("{e:?}"); }
         match e {
             Event::Close => w.close(),
+            Event::DragOver(..) => w.take_drop(Some(Take::Copy), false),
             Event::Scroll { dy, .. } => self.off = (self.off + dy).clamp(0.0, 600.0),
             Event::Key(Key::Text(t)) | Event::Commit(t) => self.edit.insert(&t),
             Event::Key(Key::Backspace) => self.edit.erase(false, false),

@@ -30,6 +30,9 @@ use crate::paint::{Moved, Painter, Quad};
 
 mod frame;
 pub(crate) use frame::LID;
+mod dnd;
+use dnd::mimes;
+pub use dnd::{Landing, Take};
 mod popup;
 pub use popup::{AROUND, Popup, Side};
 pub use wp_cursor_shape_device_v1::Shape as Cursor;
@@ -48,9 +51,9 @@ pub enum Event {
     Up { button: Button, x: f32, y: f32 },
     /** In points. `end` means fingers left the touchpad. */ Scroll { dx: f32, dy: f32, wheel: bool, end: bool },
     Preedit(String), Commit(String), /** Bytes before and after the caret. */ Erase(usize, usize),
-    /** Files held over the window. */ DragOver(f32, f32), DragLeave,
-    Dropped { uris: String, x: f32, y: f32 },
-    /** Our own drag is over. */ DragEnd,
+    /** Files held over the window. */ DragOver(f32, f32), DragLeave, /** `Window::drag_files` knows them now. */ DragFiles,
+    /** `land` is to be told once they're where they belong. */ Dropped { uris: String, x: f32, y: f32, land: Landing },
+    /** Our own drag is over. */ DragEnd, /** Whoever took it has finished with it. */ DragDone,
     /** The answer to `Window::read`. */ Data(u64, Option<Vec<u8>>),
     /** The compositor closed this popup, and those on it. */ Dismissed(u64),
     Close,
@@ -83,8 +86,6 @@ impl Waker {
     pub fn wake(&self) { let n = 1u64; unsafe { libc::write(self.0.as_raw_fd(), (&raw const n).cast(), 8); } }
 }
 
-type Mimes = Arc<Mutex<Vec<String>>>;
-
 #[derive(Default)]
 struct Seat {
     pointer: Option<wl_pointer::WlPointer>, shape: Option<WpCursorShapeDeviceV1>, keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -94,7 +95,7 @@ struct Seat {
     axis: (f32, f32), wheel: bool, stop: bool,
     /** The key held down, when it comes again, and whether it has. */ repeat: Option<(u32, Instant, bool)>, rate: (u32, u32),
     composing: bool, pre: String, commit: Option<String>, erase: (u32, u32),
-    selection: Option<wl_data_offer::WlDataOffer>, drag: Option<(wl_data_offer::WlDataOffer, u32)>,
+    selection: Option<wl_data_offer::WlDataOffer>, drag: Option<dnd::Over>,
 }
 
 /// What was held with each key that waits to be handled, and whether it only came again. By then the seat may have moved on.
@@ -120,7 +121,7 @@ pub struct Window {
     click: (Instant, (f32, f32), Button, u32), cursor: Cursor,
     /// What we put on the clipboard, and what we're dragging.
     own: Option<(wl_data_source::WlDataSource, Arc<Formats>)>, dragging: Option<wl_data_source::WlDataSource>,
-    ime: Option<[f32; 4]>, drop_move: bool,
+    ime: Option<[f32; 4]>,
     /// What other programs may call this window, and what keeps that true.
     name: Option<String>, exported: Option<ZxdgExportedV2>, activation: Option<XdgActivationV1>,
     /// The picture beside the pointer during a drag, and what it was drawn from.
@@ -223,7 +224,7 @@ impl Dispatch<wl_pointer::WlPointer, u32> for Window {
             E::Enter { serial, surface_x, surface_y, .. } => { let (surface_x, surface_y) = (from.0 as f64 + surface_x, from.1 as f64 + surface_y); (t.enter, t.at) = (serial, (surface_x as f32, surface_y as f32)); if let Some(d) = &t.shape { d.set_shape(serial, cursor); } s.events.push(Event::Motion(surface_x as f32, surface_y as f32)); }
             E::Leave { .. } => {
                 // A drag takes the pointer away, and niri puts the arrow back then.
-                if s.dragging.is_some() && let Some(d) = &t.shape { d.set_shape(t.enter, Cursor::Grabbing); }
+                if s.dragging.is_some() && let Some(d) = &t.shape { d.set_shape(t.enter, cursor); }
                 s.events.push(Event::Leave);
             }
             E::Motion { surface_x, surface_y, .. } => {
@@ -346,63 +347,30 @@ impl Dispatch<ZwpTextInputV3, u32> for Window {
 }
 fn enable(w: &ZwpTextInputV3, r: [f32; 4], on: bool) { if on { w.enable(); } w.set_cursor_rectangle(r[0] as i32, r[1] as i32, r[2].max(1.0) as i32, r[3].max(1.0) as i32); w.commit(); }
 
-impl Dispatch<wl_data_offer::WlDataOffer, Mimes> for Window { fn event(_: &mut Self, _: &wl_data_offer::WlDataOffer, e: wl_data_offer::Event, m: &Mimes, _: &Connection, _: &QueueHandle<Self>) { if let wl_data_offer::Event::Offer { mime_type } = e { m.lock().unwrap().push(mime_type); } } }
-impl Dispatch<wl_data_device::WlDataDevice, u32> for Window {
-    fn event(s: &mut Self, _: &wl_data_device::WlDataDevice, e: wl_data_device::Event, name: &u32, _: &Connection, _: &QueueHandle<Self>) {
-        use wl_data_device::Event as E;
-        let Some(i) = s.seat(*name) else { return };
-        let beside = matches!(&e, E::Enter { surface, .. } if s.rim(surface).is_some());
-        let t = &mut s.seats[i].2;
-        match e {
-            E::Selection { id } => if let Some(o) = std::mem::replace(&mut t.selection, id) { o.destroy(); },
-            // Beside the window nothing can be let go.
-            E::Enter { serial, id: Some(o), .. } if beside => { o.accept(serial, None); t.drag = Some((o, 0)); }
-            E::Enter { serial, x, y, id: Some(o), .. } => {
-                if !mimes(&o).iter().any(|m| m == "text/uri-list") { o.accept(serial, None); t.drag = Some((o, 0)); return; }
-                o.accept(serial, Some("text/uri-list".into()));
-                t.at = (x as f32, y as f32);
-                t.drag = Some((o, serial));
-                s.events.push(Event::DragOver(x as f32, y as f32));
-                s.offer_action();
-            }
-            E::Motion { x, y, .. } => { t.at = (x as f32, y as f32); if t.drag.as_ref().is_some_and(|d| d.1 != 0) { s.events.push(Event::DragOver(x as f32, y as f32)); } }
-            // This also comes after a drop, which isn't leaving.
-            E::Leave => if let Some((o, _)) = t.drag.take() { o.destroy(); s.events.push(Event::DragLeave); },
-            E::Drop => {
-                let ((x, y), Some((o, serial))) = (t.at, t.drag.take()) else { return };
-                if serial == 0 { o.destroy(); return; }
-                let r = receive(&s.conn, |fd| o.receive("text/uri-list".into(), fd));
-                let (tx, w) = (s.sent.clone(), s.waker.clone());
-                std::thread::spawn(move || {
-                    let uris = r.map(|b| String::from_utf8_lossy(&b.read()).into_owned()).unwrap_or_default();
-                    if o.version() >= 3 { o.finish(); }
-                    o.destroy();
-                    tx.send(Event::Dropped { uris, x, y }).ok();
-                    w.wake();
-                });
-            }
-            _ => {}
-        }
-    }
-    event_created_child!(Window, wl_data_device::WlDataDevice, [wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, Mimes::default())]);
-}
 impl Dispatch<wl_data_source::WlDataSource, Arc<Formats>> for Window {
     fn event(s: &mut Self, w: &wl_data_source::WlDataSource, e: wl_data_source::Event, f: &Arc<Formats>, _: &Connection, _: &QueueHandle<Self>) {
         use wl_data_source::Event as E;
         match e {
             // Whoever asks may read slowly, or be ourselves.
             E::Send { mime_type, fd } => { let f = f.clone(); std::thread::spawn(move || if let Some((_, d)) = f.iter().find(|x| x.0 == mime_type) { std::fs::File::from(fd).write_all(d).ok(); }); }
+            // The only thing that tells what would happen, over another program's window too.
+            E::Action { dnd_action } if s.dragging.as_ref() == Some(w) => {
+                let c = if dnd_action == WEnum::Value(DndAction::Copy) { Cursor::Copy } else { Cursor::Grabbing };
+                if s.cursor != c { s.cursor = c; if let Some(t) = s.seats.get(s.active) && let Some(d) = &t.2.shape { d.set_shape(t.2.enter, c); } }
+            }
+            // Let go. What becomes of it can take the other side a while.
+            E::DndDropPerformed => s.end_drag(w),
+            // If they were moved, the other side did it. Nothing is ever removed here.
             E::Cancelled | E::DndFinished => {
                 w.destroy();
-                if s.dragging.as_ref() == Some(w) { s.dragging = None; s.drop_ghost(); s.set_cursor(Cursor::Default); s.events.push(Event::DragEnd); }
+                s.end_drag(w);
+                if matches!(e, E::DndFinished) { s.events.push(Event::DragDone); }
                 if s.own.as_ref().is_some_and(|o| o.0 == *w) { s.own = None; }
             }
             _ => {}
         }
     }
 }
-
-fn mimes(o: &wl_data_offer::WlDataOffer) -> Vec<String> { o.data::<Mimes>().map(|m| m.lock().unwrap().clone()).unwrap_or_default() }
 
 struct Pipe(OwnedFd);
 impl Pipe {
@@ -576,6 +544,13 @@ impl Window {
         self.cursor = Cursor::Grabbing;
         self.dirty = true;
     }
+    fn end_drag(&mut self, s: &wl_data_source::WlDataSource) {
+        if self.dragging.as_ref() != Some(s) { return; }
+        self.dragging = None;
+        self.drop_ghost();
+        self.set_cursor(Cursor::Default);
+        self.events.push(Event::DragEnd);
+    }
     fn drop_ghost(&mut self) { if let Some((s, v, _)) = self.ghost.take() { if let Some(v) = v { v.destroy(); } s.destroy(); } }
     fn draw_ghost(&mut self, app: &mut impl Program, p: &mut Painter) {
         let k = self.scale as f32 / 120.0;
@@ -605,12 +580,6 @@ impl Window {
     /// How many quick presses the last one made.
     pub fn clicks(&self) -> u32 { self.click.3 }
     pub fn is_dragging(&self) -> bool { self.dragging.is_some() }
-    /// Whether files held over the window would be moved, not copied.
-    pub fn set_drop_move(&mut self, on: bool) { if self.drop_move != on { self.drop_move = on; self.offer_action(); } }
-    fn offer_action(&self) {
-        let a = if self.drop_move { DndAction::Move } else { DndAction::Copy };
-        for s in &self.seats { if let Some((o, n)) = &s.2.drag && *n != 0 && o.version() >= 3 { o.set_actions(a, a); } }
-    }
 
     fn pixels(&self) -> (u32, u32) { let p = |v: i32| ((v as f32 * self.scale as f32 / 120.0).round() as u32).max(1); (p(self.size.0), p(self.size.1)) }
 
@@ -833,7 +802,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let mut w = Window {
         conn: conn.clone(), q: q.clone(), globals, comp, shm, surface, view, top, shell: base, xdg: xs, frame: frame::Frame::new(asked.is_none(), false, title, min), popups: vec![], parts: vec![], refused: 0, leaving: vec![], light: false, effects: None, blurs: false, seats: vec![], active: 0, size, fixed: (size == min).then_some(size), past: vec![size], held: false, early: true, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
         gpu: None, coming: None, no_gpu: qingqi_core::without_gpu(), asked: None, cards: (None, None), moved: false, streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], keys: Keys::default(), waker, timer: None, sent, inbox, next: 0,
-        click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, drop_move: false, name: None, exported: None, activation, ghost: None,
+        click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, name: None, exported: None, activation, ghost: None,
     };
     for g in w.globals.contents().clone_list() { if g.interface == "wl_seat" { let r = w.globals.registry().clone(); w.add_seat(&r, g.name, g.version, &q); } }
     conn.flush().ok();
@@ -863,9 +832,10 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
         let ready = w.configured && !w.early;
         if (w.dirty || w.light) && ready { let had = w.has_popups(); w.sync_popups(&mut app); w.draw_popups(&mut app, &mut p); if had || w.has_popups() { conn.flush().ok(); } }
         if w.dirty && ready && !w.waiting { w.draw(&mut app, &mut p); }
-        if w.light && ready { continue; }
+        // Popups that want to be drawn again at once. The compositor is listened to all the same: they could want that for good.
+        let at_once = w.light && ready;
         w.drop_unseen();
-        let resting = !w.idle && !w.popups_move() && w.coming.is_none() && ready;
+        let resting = !at_once && !w.idle && !w.popups_move() && w.coming.is_none() && ready;
         let rest = if w.heavy { REST } else { LONG_REST };
         if resting && w.last.elapsed() >= rest {
             w.rest(&mut app, &mut p);
@@ -878,7 +848,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
         let watch = look.as_mut().and_then(Option::as_mut);
         let Some(guard) = queue.prepare_read() else { continue };
         let next = w.seats.iter().filter_map(|s| s.2.repeat.map(|r| r.1)).chain(w.timer).chain(w.leaving_until()).chain(watch.as_ref().and_then(|l| l.next())).chain((resting && !w.idle).then_some(w.last + rest)).min();
-        let wait = if !w.events.is_empty() { 0 } else { next.map_or(-1, |t| t.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32) };
+        let wait = if at_once || !w.events.is_empty() { 0 } else { next.map_or(-1, |t| t.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32) };
         // Nobody waits for one that's negative.
         let mut f = [guard.connection_fd().as_raw_fd(), w.waker.0.as_raw_fd(), watch.as_ref().map_or(-1, |l| l.fd().as_raw_fd())].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
         unsafe { libc::poll(f.as_mut_ptr(), 3, wait); }
