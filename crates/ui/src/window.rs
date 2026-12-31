@@ -302,11 +302,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, u32> for Window {
         let t = &mut s.seats[i].2;
         match e {
             // Everyone given this file shares its position, so read from a fixed place.
-            E::Keymap { fd, size, .. } => { let mut b = vec![0; size as usize]; if std::os::unix::fs::FileExt::read_exact_at(&std::fs::File::from(fd), &mut b, 0).is_ok() { t.keymap = Keymap::new(&String::from_utf8_lossy(&b)); } }
+            E::Keymap { fd, size, .. } => { let mut b = vec![0; size as usize]; if std::os::unix::fs::FileExt::read_exact_at(&std::fs::File::from(fd), &mut b, 0).is_ok() { t.keymap = Keymap::new(&String::from_utf8_lossy(&b)); if t.keymap.is_none() { t.repeat = None; } } }
             E::Enter { serial, .. } => { t.serial = serial; s.active = i; s.events.push(Event::Focus(true)); }
             E::Leave { .. } => { t.repeat = None; if t.mods != Mods::default() { t.mods = Mods::default(); s.events.push(Event::Mods(t.mods)); } s.events.push(Event::Focus(false)); }
             E::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => if let Some(k) = &mut t.keymap { let m = k.update(mods_depressed, mods_latched, mods_locked, group); if m != t.mods { t.mods = m; s.events.push(Event::Mods(m)); } },
-            E::RepeatInfo { rate, delay } => t.rate = (rate.max(0) as u32, delay.max(0) as u32),
+            E::RepeatInfo { rate, delay } => { t.rate = (rate.clamp(0, 1000) as u32, delay.max(0) as u32); if rate <= 0 { t.repeat = None; } }
             E::Key { serial, key, state, .. } => {
                 t.serial = serial;
                 s.active = i;
@@ -843,15 +843,19 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     fonts.join().ok();
     let mut p = Painter::new(family);
     let mut look = None;
+    let mut heard = true;
     while !w.closed {
         queue.dispatch_pending(&mut w).map_err(|x| e(&x))?;
         let now = Instant::now();
-        for i in 0..w.seats.len() {
+        // What comes by itself waits until the compositor was listened to and there was time to draw. The key may have been let go of while the last one was still being worked on, and there'd be no end to it.
+        let again = std::mem::take(&mut heard);
+        for i in 0..if again { w.seats.len() } else { 0 } {
             let t = &mut w.seats[i].2;
+            // The next one counts from now, so what there was no time for is left out.
             if let Some((c, at, _)) = t.repeat && at <= now && let Some(k) = &mut t.keymap { t.repeat = Some((c, now + Duration::from_millis(1000 / t.rate.0.max(1) as u64), true)); if let Some(k) = k.key(c, t.mods) { w.keys.came(t.mods, true); w.events.push(Event::Key(k)); } }
         }
-        if w.timer.is_some_and(|t| t <= now) { w.timer = None; w.events.push(Event::Timer); }
-        while let Ok(x) = w.inbox.try_recv() { w.events.push(x); }
+        if again && w.timer.is_some_and(|t| t <= now) { w.timer = None; w.events.push(Event::Timer); }
+        if again { while let Ok(x) = w.inbox.try_recv() { w.events.push(x); } }
         if !w.events.is_empty() { for x in std::mem::take(&mut w.events) { if matches!(x, Event::Key(_)) { w.keys.next(); } app.event(x, &mut w); } continue; }
         w.want_blur();
         if w.dirty { w.draw_ghost(&mut app, &mut p); }
@@ -874,10 +878,11 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
         let watch = look.as_mut().and_then(Option::as_mut);
         let Some(guard) = queue.prepare_read() else { continue };
         let next = w.seats.iter().filter_map(|s| s.2.repeat.map(|r| r.1)).chain(w.timer).chain(w.leaving_until()).chain(watch.as_ref().and_then(|l| l.next())).chain((resting && !w.idle).then_some(w.last + rest)).min();
-        let wait = next.map_or(-1, |t| t.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32);
+        let wait = if !w.events.is_empty() { 0 } else { next.map_or(-1, |t| t.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32) };
         // Nobody waits for one that's negative.
         let mut f = [guard.connection_fd().as_raw_fd(), w.waker.0.as_raw_fd(), watch.as_ref().map_or(-1, |l| l.fd().as_raw_fd())].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
         unsafe { libc::poll(f.as_mut_ptr(), 3, wait); }
+        heard = true;
         if f[0].revents != 0 { if let Err(x) = guard.read() && !matches!(&x, wayland_client::backend::WaylandError::Io(i) if i.kind() == std::io::ErrorKind::WouldBlock) { return Err(e(&x)); } } else { drop(guard); }
         if f[1].revents != 0 { let mut n = 0u64; unsafe { libc::read(w.waker.0.as_raw_fd(), (&raw mut n).cast(), 8); } if w.coming.is_some() || w.frame.learnt() { w.dirty = true; } w.events.push(Event::Wake); }
         if let Some(l) = watch {
