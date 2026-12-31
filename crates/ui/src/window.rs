@@ -54,7 +54,7 @@ pub enum Event {
     /** Files held over the window. */ DragOver(f32, f32), DragLeave, /** `Window::drag_files` knows them now. */ DragFiles,
     /** `land` is to be told once they're where they belong. */ Dropped { uris: String, x: f32, y: f32, land: Landing },
     /** Our own drag is over. */ DragEnd, /** Whoever took it has finished with it. */ DragDone,
-    /** The answer to `Window::read`. */ Data(u64, Option<Vec<u8>>),
+    /** The answer to `Window::read`. None if it couldn't be read to its end. */ Data(u64, Option<Vec<u8>>),
     /** The compositor closed this popup, and those on it. */ Dismissed(u64),
     Close,
 }
@@ -121,7 +121,7 @@ pub struct Window {
     click: (Instant, (f32, f32), Button, u32), cursor: Cursor,
     /// What we put on the clipboard, and what we're dragging.
     own: Option<(wl_data_source::WlDataSource, Arc<Formats>)>, dragging: Option<wl_data_source::WlDataSource>,
-    ime: Option<[f32; 4]>,
+    ime: Option<[f32; 4]>, /** Files were let go, and it isn't known yet which. */ landing: bool,
     /// What other programs may call this window, and what keeps that true.
     name: Option<String>, exported: Option<ZxdgExportedV2>, activation: Option<XdgActivationV1>,
     /// The picture beside the pointer during a drag, and what it was drawn from.
@@ -372,15 +372,21 @@ impl Dispatch<wl_data_source::WlDataSource, Arc<Formats>> for Window {
     }
 }
 
+/// How long the other side may say nothing.
+const SILENCE: Duration = Duration::from_secs(5);
 struct Pipe(OwnedFd);
 impl Pipe {
-    /// Everything the other side writes, unless it stops for too long.
-    fn read(self) -> Vec<u8> {
+    /// Everything the other side writes. None if it stopped before the end: a part of a list of files says something else than all of it.
+    fn read(self, silence: Duration) -> Option<Vec<u8>> {
         let (mut out, mut f, mut b) = (vec![], std::fs::File::from(self.0), [0; 65536]);
         loop {
             let mut p = libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            if unsafe { libc::poll(&mut p, 1, 5000) } <= 0 { return out; }
-            match f.read(&mut b) { Ok(0) | Err(_) => return out, Ok(n) => out.extend_from_slice(&b[..n]) }
+            match unsafe { libc::poll(&mut p, 1, silence.as_millis() as i32) } {
+                0 => return None,
+                n if n < 0 => if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue } else { return None },
+                _ => {}
+            }
+            match f.read(&mut b) { Ok(0) => return Some(out), Ok(n) => out.extend_from_slice(&b[..n]), Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {} Err(_) => return None }
         }
     }
 }
@@ -524,7 +530,7 @@ impl Window {
         let r = self.seats.get(self.active).and_then(|s| s.2.selection.as_ref()).filter(|o| mimes(o).iter().any(|m| m == mime)).and_then(|o| receive(&self.conn, |fd| o.receive(mime.into(), fd)));
         let Some(r) = r else { self.events.push(Event::Data(id, None)); return id };
         let (tx, w) = (self.sent.clone(), self.waker.clone());
-        std::thread::spawn(move || { tx.send(Event::Data(id, Some(r.read()))).ok(); w.wake(); });
+        std::thread::spawn(move || { tx.send(Event::Data(id, r.read(SILENCE))).ok(); w.wake(); });
         id
     }
     /// Starts dragging out. Only works while a button is held.
@@ -802,7 +808,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     let mut w = Window {
         conn: conn.clone(), q: q.clone(), globals, comp, shm, surface, view, top, shell: base, xdg: xs, frame: frame::Frame::new(asked.is_none(), false, title, min), popups: vec![], parts: vec![], refused: 0, leaving: vec![], light: false, effects: None, blurs: false, seats: vec![], active: 0, size, fixed: (size == min).then_some(size), past: vec![size], held: false, early: true, scale: 120, configured: false, acked: false, dirty: true, brief: false, waiting: false, closed: false, buffers: vec![],
         gpu: None, coming: None, no_gpu: qingqi_core::without_gpu(), asked: None, cards: (None, None), moved: false, streak: 0, last: Instant::now(), idle: false, shown: Default::default(), heavy: true, began: None, events: vec![], keys: Keys::default(), waker, timer: None, sent, inbox, next: 0,
-        click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, name: None, exported: None, activation, ghost: None,
+        click: (Instant::now(), (-99.0, 0.0), Button::Left, 0), cursor: Cursor::Default, own: None, dragging: None, ime: None, landing: false, name: None, exported: None, activation, ghost: None,
     };
     for g in w.globals.contents().clone_list() { if g.interface == "wl_seat" { let r = w.globals.registry().clone(); w.add_seat(&r, g.name, g.version, &q); } }
     conn.flush().ok();
@@ -824,8 +830,8 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
             if let Some((c, at, _)) = t.repeat && at <= now && let Some(k) = &mut t.keymap { t.repeat = Some((c, now + Duration::from_millis(1000 / t.rate.0.max(1) as u64), true)); if let Some(k) = k.key(c, t.mods) { w.keys.came(t.mods, true); w.events.push(Event::Key(k)); } }
         }
         if again && w.timer.is_some_and(|t| t <= now) { w.timer = None; w.events.push(Event::Timer); }
-        if again { while let Ok(x) = w.inbox.try_recv() { w.events.push(x); } }
-        if !w.events.is_empty() { for x in std::mem::take(&mut w.events) { if matches!(x, Event::Key(_)) { w.keys.next(); } app.event(x, &mut w); } continue; }
+        if again { while let Ok(x) = w.inbox.try_recv() { if matches!(x, Event::Dropped { .. } | Event::DragLeave) { w.landing = false; } w.events.push(x); } }
+        if !w.events.is_empty() { for x in std::mem::take(&mut w.events) { if matches!(x, Event::Key(_)) { w.keys.next(); } let over = matches!(x, Event::DragOver(..)); app.event(x, &mut w); if over { w.take_unsaid(); } } continue; }
         w.want_blur();
         if w.dirty { w.draw_ghost(&mut app, &mut p); }
         if w.early && w.configured && app.opens(&mut p, &mut w) { w.early = false; }
@@ -886,6 +892,28 @@ mod tests {
     use super::*;
     use crate::paint::Kind;
 
+    #[test]
+    fn only_all_of_it_counts() {
+        use std::os::unix::net::UnixStream;
+        let soon = Duration::from_millis(60);
+        let read = |f: &dyn Fn(UnixStream) -> Option<UnixStream>| { let (a, b) = UnixStream::pair().unwrap(); let kept = f(b); let r = Pipe(a.into()).read(soon); drop(kept); r };
+        let say = |mut s: &UnixStream, t: &str| s.write_all(t.as_bytes()).unwrap();
+        assert_eq!(read(&|s| { say(&s, "file:///a\r\nfile:///b\r\n"); None }).unwrap(), b"file:///a\r\nfile:///b\r\n");
+        assert_eq!(read(&|_| None).unwrap(), b"");
+        // It stops between two names, inside of one, or says nothing.
+        for t in ["file:///a\r\n", "file:///Fotos", ""] { assert_eq!(read(&|s| { say(&s, t); Some(s) }), None); }
+        // It goes away with something of ours unread, which is an error after what it said.
+        let (a, b) = UnixStream::pair().unwrap();
+        say(&a, "x");
+        say(&b, "file:///a\r\n");
+        drop(b);
+        assert_eq!(Pipe(a.into()).read(soon), None);
+        // Slow isn't stopped.
+        let (a, b) = UnixStream::pair().unwrap();
+        let t = std::thread::spawn(move || for c in "file:///a".chars() { std::thread::sleep(Duration::from_millis(10)); say(&b, &c.to_string()); });
+        assert_eq!(Pipe(a.into()).read(Duration::from_secs(2)).unwrap(), b"file:///a");
+        t.join().unwrap();
+    }
     #[test]
     fn titles_can_be_sent() {
         assert_eq!((titled("下载"), titled("a\u{202e}\n\u{2066}b\tc\u{7}\u{1b}[0m\0d")), ("下载".into(), "a b c[0md".into()));

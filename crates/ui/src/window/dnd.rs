@@ -54,7 +54,7 @@ impl Landing {
 impl Drop for Landing { fn drop(&mut self) { self.offer.destroy(); self.conn.flush().ok(); } }
 
 /// One over the window. A serial of 0: it has nothing for us.
-pub(super) struct Over { offer: wl_data_offer::WlDataOffer, serial: u32, take: (Option<Take>, bool) }
+pub(super) struct Over { offer: wl_data_offer::WlDataOffer, serial: u32, take: Option<(Option<Take>, bool)> }
 fn data(o: &wl_data_offer::WlDataOffer) -> Data { o.data::<Data>().cloned().unwrap_or_default() }
 
 impl Dispatch<wl_data_device::WlDataDevice, u32> for Window {
@@ -67,11 +67,11 @@ impl Dispatch<wl_data_device::WlDataDevice, u32> for Window {
         match e {
             E::Selection { id } => if let Some(o) = std::mem::replace(&mut t.selection, id) { o.destroy(); },
             E::Enter { serial, x, y, id: Some(offer), .. } => {
-                // Until the program wants them. Beside the window nothing can be let go.
+                // Until the program wants them. Beside the window nothing can be let go, nor while others were and are still to be named.
                 offer.accept(serial, None);
                 let d = data(&offer);
-                let files = !beside && d.mimes.lock().unwrap().iter().any(|m| m == FILES);
-                if let Some(o) = t.drag.replace(Over { offer: offer.clone(), serial: if files { serial } else { 0 }, take: (None, false) }) { o.offer.destroy(); }
+                let files = !beside && !s.landing && d.mimes.lock().unwrap().iter().any(|m| m == FILES);
+                if let Some(o) = t.drag.replace(Over { offer: offer.clone(), serial: if files { serial } else { 0 }, take: None }) { o.offer.destroy(); }
                 if !files { return; }
                 t.at = (x as f32, y as f32);
                 s.events.push(Event::DragOver(x as f32, y as f32));
@@ -79,21 +79,23 @@ impl Dispatch<wl_data_device::WlDataDevice, u32> for Window {
                 if own || !d.allows(DndAction::Move) { return; }
                 let r = receive(&s.conn, |fd| offer.receive(FILES.into(), fd));
                 let (tx, w) = (s.sent.clone(), s.waker.clone());
-                std::thread::spawn(move || if let Some(v) = r.map(Pipe::read).filter(|v| !v.is_empty()) { d.uris.set(String::from_utf8_lossy(&v).into_owned()).ok(); tx.send(Event::DragFiles).ok(); w.wake(); });
+                std::thread::spawn(move || if let Some(v) = r.and_then(|r| r.read(SILENCE)).filter(|v| !v.is_empty()) { d.uris.set(String::from_utf8_lossy(&v).into_owned()).ok(); tx.send(Event::DragFiles).ok(); w.wake(); });
             }
             E::Motion { x, y, .. } => { t.at = (x as f32, y as f32); if t.drag.as_ref().is_some_and(|d| d.serial != 0) { s.events.push(Event::DragOver(x as f32, y as f32)); } }
             // This also comes after a drop, which isn't leaving.
             E::Leave => if let Some(o) = t.drag.take() { o.offer.destroy(); s.events.push(Event::DragLeave); },
             E::Drop => {
                 let ((x, y), Some(o)) = (t.at, t.drag.take()) else { return };
-                if o.serial == 0 || o.take.0.is_none() { o.offer.destroy(); s.events.push(Event::DragLeave); return; }
+                if o.serial == 0 || o.take.is_none_or(|t| t.0.is_none()) { o.offer.destroy(); s.events.push(Event::DragLeave); return; }
                 let land = Landing { data: data(&o.offer), offer: o.offer, conn: s.conn.clone() };
                 let known = land.data.uris.get().cloned();
                 let r = if known.is_none() { receive(&s.conn, |fd| land.offer.receive(FILES.into(), fd)) } else { None };
                 let (tx, w) = (s.sent.clone(), s.waker.clone());
+                s.landing = true;
                 std::thread::spawn(move || {
-                    let uris = known.or_else(|| r.map(|b| String::from_utf8_lossy(&b.read()).into_owned())).unwrap_or_default();
-                    tx.send(Event::Dropped { uris, x, y, land }).ok();
+                    let uris = known.or_else(|| r.and_then(|b| b.read(SILENCE)).map(|v| String::from_utf8_lossy(&v).into_owned()));
+                    // As if it had left, if nobody can tell what all of it was. Without `land` the source hears that too.
+                    tx.send(match uris { Some(uris) => Event::Dropped { uris, x, y, land }, None => { drop(land); Event::DragLeave } }).ok();
                     w.wake();
                 });
             }
@@ -109,10 +111,12 @@ impl Window {
     pub fn drag_moves(&self) -> bool { self.over().is_some_and(|o| data(&o.offer).allows(DndAction::Move)) }
     /// The files held over the window as a list of URIs, once that's known. It's only asked for if they may be moved and come from another window.
     pub fn drag_files(&self) -> Option<String> { self.over().and_then(|o| data(&o.offer).uris.get().cloned()) }
-    /// What's to become of the files held over the window if they're let go now, and whether the other way would do too. `Landing` says what it came to. None, also when nothing is said, refuses them.
+    /// Copies are always safe.
+    pub(super) fn take_unsaid(&mut self) { if self.over().is_some_and(|o| o.take.is_none()) { self.take_drop(Some(Take::Copy), false); } }
+    /// What's to become of the files held over the window if they're let go now, and whether the other way would do too. `Landing` says what it came to. None refuses them. A program that never says it gets copies.
     pub fn take_drop(&mut self, t: Option<Take>, either: bool) {
-        for o in self.seats.iter_mut().filter_map(|s| s.2.drag.as_mut()).filter(|o| o.serial != 0 && o.take != (t, either)) {
-            o.take = (t, either);
+        for o in self.seats.iter_mut().filter_map(|s| s.2.drag.as_mut()).filter(|o| o.serial != 0 && o.take != Some((t, either))) {
+            o.take = Some((t, either));
             o.offer.accept(o.serial, t.map(|_| FILES.into()));
             let (all, one) = wanted(t, either);
             if o.offer.version() >= 3 { o.offer.set_actions(all, one); }
