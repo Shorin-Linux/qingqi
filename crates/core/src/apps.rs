@@ -27,6 +27,8 @@ impl App {
         let valid = name.contains('.') && name.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)));
         (valid && keys.contains(&("DBusActivatable", "true"))).then(|| (name.to_owned(), keys.iter().any(|k| k.0 == "X-Flatpak")))
     }
+    /// Its id without the ending, as others know it. For `kde/a.desktop` that's `kde-a`.
+    pub fn short_id(&self) -> &str { self.id.strip_suffix(".desktop").unwrap_or(&self.id) }
     pub fn bus_name(&self) -> Option<String> { self.bus().map(|b| b.0) }
     /// The name if it can be given these files as they are. GLib shares them with a Flatpak first, and has addresses of its own for what's on a server.
     fn takes_over_bus(&self, paths: &[PathBuf]) -> Option<String> {
@@ -111,17 +113,22 @@ pub fn for_mime<'a>(apps: &'a [App], mime: &str) -> Vec<&'a App> {
 pub struct Focus(Option<Arc<(Box<Ask>, OnceLock<Option<String>>)>>);
 type Ask = dyn Fn(&str) -> Option<String> + Send + Sync;
 
+fn usable(token: &String) -> bool { !token.is_empty() && !token.contains('\0') }
+
 /// What a program finds its token by: one for Wayland's, one for X11's.
 const TOKENS: [&str; 2] = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"];
 
 impl Focus {
     /// `ask` gets the id of the program's desktop file, or nothing where that isn't known. It's called once at most.
     pub fn new(ask: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self { Focus(Some(Arc::new((Box::new(ask), OnceLock::new())))) }
-    fn token(&self, id: &str) -> Option<&str> { let f = self.0.as_ref()?; f.1.get_or_init(|| (f.0)(id).filter(|t| !t.is_empty() && !t.contains('\0'))).as_deref() }
+    fn token(&self, id: &str) -> Option<&str> { let f = self.0.as_ref()?; f.1.get_or_init(|| (f.0)(id).filter(usable)).as_deref() }
+
+    /// Asks already, for the program that will be shown while it starts: `id` is only worked out if nothing has been asked yet. What follows gets that token, and it may well be a guess, as with `open`.
+    pub fn ask(&self, id: impl FnOnce() -> String) { if let Some(f) = &self.0 { f.1.get_or_init(|| (f.0)(&id()).filter(usable)); } }
 
     /// Starts a program that outlives this one and stays out of its terminal. `id` is that of its desktop file, or empty.
     pub fn spawn(&self, cmd: &mut Command, id: &str) -> Result<Started, String> { launch(cmd, self.token(id)).map(|()| Started(None)) }
-    /// Opens files with their default program, whichever that is. One that's started over D-Bus gets no token this way.
+    /// Opens files with their default program, whichever that is, so `ask` first if it's known. One that's started over D-Bus gets no token this way.
     pub fn open(&self, paths: &[PathBuf]) -> Result<Started, String> { self.spawn(Command::new("gio").arg("open").args(paths), "") }
     /// Opens a file with its default program, which the system has said is this one.
     pub fn open_by_default(&self, app: &App, path: &PathBuf) -> Result<Started, String> {
@@ -136,7 +143,7 @@ impl Focus {
         if let Some(s) = over_bus(app, token, paths) { return Ok(s); }
         launch(Command::new("gio").arg("launch").arg(&app.file).args(paths), token).map(|()| Started(None))
     }
-    fn token_for(&self, app: &App) -> Option<&str> { self.token(app.id.strip_suffix(".desktop").unwrap_or(&app.id)) }
+    fn token_for(&self, app: &App) -> Option<&str> { self.token(app.short_id()) }
 }
 
 /// Something that's on its way, whatever becomes of this program.
@@ -255,6 +262,13 @@ mod tests {
         // All that one action starts shares one, and there's one wait for it at most.
         assert_eq!([say(&one, "a"), say(&one, "b"), say(&f(), ""), say(&none, "none"), say(&none, "a"), say(&Focus::default(), "a")], ["token 1|token 1", "token 1|token 1", "token 2|token 2", "|", "|", "|"]);
         assert_eq!(*asked.lock().unwrap(), ["a", "", "none"]);
+        // The first to know the program says so, and it's only worked out for that.
+        let early = f();
+        early.ask(|| "b".into());
+        early.ask(|| panic!());
+        assert_eq!([say(&early, ""), say(&early, "c")], ["token 4|token 4"; 2]);
+        assert_eq!(asked.lock().unwrap().last().unwrap(), "b");
+        Focus::default().ask(|| panic!());
         // Not even for a moment in this one.
         assert!(before == TOKENS.map(std::env::var_os));
     }
