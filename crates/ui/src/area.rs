@@ -264,9 +264,9 @@ pub fn word(t: &str, b: usize) -> Range<usize> {
 
 /// Letters that fill a square and can stand at the start of a line, whatever is before them.
 pub fn wide(c: char) -> bool { matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ffef}' | '\u{1f300}'..='\u{1faff}' | '\u{20000}'..='\u{3ffff}') }
-/// Signs that belong to what's before them, and to what's after them.
-const ENDS: &str = "，。、；：？！…—～·）」』】》〉〕”’％‰℃,.;:?!)]}%ー々ぁぃぅぇぉっゃゅょァィゥェォッャュョ";
-const STARTS: &str = "（「『【《〈〔“‘([{￥＄$#＃@";
+/// Signs that belong to what's before them, and to what's after them. Those of Chinese are written by their numbers, as they're no text that has to be said in English.
+const ENDS: &str = "\u{ff0c}\u{3002}\u{3001}\u{ff1b}\u{ff1a}\u{ff1f}\u{ff01}…—\u{ff5e}·\u{ff09}\u{300d}\u{300f}\u{3011}\u{300b}\u{3009}\u{3015}”’\u{ff05}‰℃,.;:?!)]}%ー\u{3005}ぁぃぅぇぉっゃゅょァィゥェォッャュョ";
+const STARTS: &str = "\u{ff08}\u{300c}\u{300e}\u{3010}\u{300a}\u{3008}\u{3014}“‘([{\u{ffe5}\u{ff04}$#\u{ff03}@";
 /// Whether a line may end between two letters.
 fn may_end(a: char, b: char) -> bool {
     if b.is_whitespace() { return false; }
