@@ -63,6 +63,8 @@ pub trait Program {
     fn event(&mut self, e: Event, w: &mut Window);
     /// Whether `draw` puts the buttons of `Window::bar` into a toolbar of its own, if there are any. Otherwise they come above the window, with its title.
     fn bars(&self) -> bool { false }
+    /// Whether `Window::grip` moves the window also where the title bar isn't ours. Compositors that say they draw it may well draw none, as tiling ones do, and then there'd be nothing to take the window by.
+    fn moves(&self) -> bool { false }
     /// Whether to show the window by now. Asked again after whatever happens, until it's so: one that waits for a moment opens with the right content and in the right size. The compositor has said the scale by then.
     fn opens(&mut self, _: &mut Painter, _: &mut Window) -> bool { true }
     /// Describes the frame, in pixels. `scale` is pixels per point.
@@ -814,7 +816,7 @@ pub fn run<A: Program>(id: &str, title: &str, parent: Option<&str>, size: (i32, 
     conn.flush().ok();
     // The compositor answers while the program and its fonts load.
     let mut app = make(&mut w);
-    w.frame.bars = app.bars();
+    (w.frame.bars, w.frame.moves) = (app.bars(), app.moves());
     fonts.join().ok();
     let mut p = Painter::new(family);
     let mut look = None;

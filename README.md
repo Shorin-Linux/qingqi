@@ -67,6 +67,9 @@ if w.grip(tree.grip_at(x, y, &|e| e.action == Some(Act::Nothing)), button, x, y,
 // 标签页、地址栏这类点击另有用途的地方，加上 `lends()` 后按住拖动也能移动窗口，单击照旧
 let path = path.lends();
 
+// 合成器自称负责标题栏时，默认不处理。有些平铺合成器其实什么都不画，程序想在那里也能拖动时，加上：
+fn moves(&self) -> bool { true }
+
 // 按钮的动作
 Act::Window(c) => w.control(c),
 ```

@@ -79,6 +79,8 @@ pub(super) struct Frame {
     pub(super) next: Says, now: Says, /** What the compositor can't do, by its numbers. */ cannot: Vec<u32>,
     /// The program has the buttons in its own toolbar.
     pub(super) bars: bool,
+    /// Its toolbar moves the window whoever draws the title bar.
+    pub(super) moves: bool,
     pub(super) title: String, pub(super) min: (i32, i32),
     shade: Option<(Extra, Option<Shade>)>,
     lid: Option<(Extra, Vec<Quad>, (u32, u32))>, tree: Option<El<Control>>, hot: String,
@@ -132,6 +134,7 @@ impl Frame {
     }
     pub(super) fn can(&mut self, all: &[u8]) { self.cannot = (1..=4u32).filter(|n| !all.chunks_exact(4).any(|c| c == n.to_ne_bytes())).collect(); }
     fn drawn(&self) -> bool { self.now.ours && !self.now.full }
+    fn grips(&self) -> bool { (self.now.ours || self.moves) && !self.now.full }
     /// How high the bar above the window is, if there's one.
     pub(super) fn above(&self) -> i32 { Self::lid_for(&self.now, self.bars) }
     fn lid_for(s: &Says, bars: bool) -> i32 { if s.ours && !s.full && !bars { LID as i32 } else { 0 } }
@@ -168,7 +171,7 @@ impl Window {
     /// A press on a free place of the toolbar, as `El::grip_at` says: it moves the window, or does what the desktop has such presses do.
     /// On something lent it moves the window too, but comes once more, as the program's, when it's let go without that. False if it's none of ours, and nothing has happened.
     pub fn grip(&mut self, on: Grip, button: Button, x: f32, y: f32, clicks: u32) -> bool {
-        if on == Grip::No || !self.frame.drawn() { return false; }
+        if on == Grip::No || !self.frame.grips() { return false; }
         if on == Grip::Lent {
             if button != Button::Left || self.frame.lent == Lent::Back { return false; }
             (self.frame.held, self.frame.lent) = (Some((x, y)), Lent::Held { x, y, clicks });
@@ -209,7 +212,8 @@ impl Window {
         let (old, was) = (self.frame.above(), self.frame.now);
         self.frame.now = self.frame.next;
         if was == self.frame.now { return; }
-        if !self.frame.drawn() { (self.frame.shade, self.frame.held) = (None, None); if self.frame.lent != Lent::Back { self.frame.lent = Lent::No; } }
+        if !self.frame.drawn() { self.frame.shade = None; }
+        if !self.frame.grips() { self.frame.held = None; if self.frame.lent != Lent::Back { self.frame.lent = Lent::No; } }
         if self.frame.above() == 0 { (self.frame.lid, self.frame.tree) = (None, None); }
         if self.frame.above() != old {
             // They'd be somewhere else.
@@ -405,6 +409,13 @@ mod tests {
         // The first one closed a menu.
         assert_eq!(of(&[2, 3, 4]), [false, true, false]);
         assert_eq!(of(&[1, 1, 2]), [false, false, true]);
+    }
+    #[test]
+    fn who_draws_the_title_bar_decides_unless_the_program_does() {
+        let of = |ours, full, moves| { let mut f = Frame::new(ours, true, "", (0, 0)); (f.next.full, f.moves) = (full, moves); f.now = f.next; (f.drawn(), f.grips()) };
+        assert_eq!([of(true, false, false), of(false, false, false), of(true, true, false)], [(true, true), (false, false), (false, false)]);
+        // It can be moved, and still has nothing of ours around it.
+        assert_eq!([of(false, false, true), of(false, true, true), of(true, false, true)], [(false, true), (false, false), (true, true)]);
     }
     #[test]
     fn sizes_count_once_all_is_said() {
